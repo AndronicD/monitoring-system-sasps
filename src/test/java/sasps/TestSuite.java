@@ -1,13 +1,18 @@
 package sasps;
 
+import sasps.alerts.AlertTests;
+import sasps.bench.BenchTests;
+import sasps.config.OptionsTests;
 import sasps.contracts.ContractTests;
 import sasps.contracts.Metric;
 import sasps.contracts.MetricCollector;
 import sasps.contracts.Reading;
 import sasps.contracts.Sample;
+import sasps.distribution.DistributionTests;
 import sasps.metrics.CollectorTests;
 import sasps.monitoring.demo.MonitoringTests;
 import sasps.server.ServerTests;
+import sasps.stats.StatsTests;
 
 import java.time.Instant;
 import java.util.List;
@@ -24,6 +29,11 @@ public final class TestSuite {
         CollectorTests.run();
         MonitoringTests.run();
         ServerTests.run();
+        DistributionTests.run();
+        AlertTests.run();
+        StatsTests.run();
+        OptionsTests.run();
+        BenchTests.run();
         System.out.println("PASS: " + checks + " checks");
     }
 

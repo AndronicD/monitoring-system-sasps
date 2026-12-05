@@ -1,5 +1,6 @@
 package sasps.server;
 
+import sasps.alerts.Alert;
 import sasps.contracts.Metric;
 import sasps.contracts.MetricCollector;
 import sasps.contracts.Reading;
@@ -58,6 +59,14 @@ public final class Json {
 
     public static String metadata(List<MetricCollector> collectors, int intervalMs,
                                   int historyCapacity, String interfaceName) {
+        return metadata(collectors, intervalMs, historyCapacity, interfaceName, Map.of());
+    }
+
+    public static String metadata(List<MetricCollector> collectors, int intervalMs, int historyCapacity,
+                                  String interfaceName, Map<String, String> variants) {
+        String selected = new java.util.TreeMap<>(variants).entrySet().stream()
+            .map(e -> quote(e.getKey()) + ":" + quote(e.getValue()))
+            .collect(Collectors.joining(",", "{", "}"));
         String metrics = collectors.stream().flatMap(c -> c.metrics().stream()).map(Json::metric)
             .collect(Collectors.joining(",", "[", "]"));
         return "{\"samplingDelayMs\":" + intervalMs + ",\"historyCapacity\":" + historyCapacity
@@ -66,7 +75,17 @@ public final class Json {
             + ",\"javaVersion\":" + quote(System.getProperty("java.version"))
             + ",\"logicalProcessors\":" + Runtime.getRuntime().availableProcessors()
             + ",\"processNetwork\":\"unavailable: no per-process network counters in standard JDK\""
+            + ",\"variants\":" + selected
             + ",\"metrics\":" + metrics + "}";
+    }
+
+    public static String alerts(List<Alert> alerts, long total) {
+        String items = alerts.stream().map(a -> "{\"rule\":" + quote(a.rule().toString())
+                + ",\"metric\":" + quote(a.rule().metricId()) + ",\"value\":" + a.value()
+                + ",\"threshold\":" + a.rule().threshold() + ",\"sampleSequence\":" + a.sampleSequence()
+                + ",\"sampleTimestamp\":" + quote(a.sampleTimestamp().toString()) + "}")
+            .collect(Collectors.joining(",", "[", "]"));
+        return "{\"total\":" + total + ",\"recent\":" + items + "}";
     }
 
     private static String metric(Metric metric) {

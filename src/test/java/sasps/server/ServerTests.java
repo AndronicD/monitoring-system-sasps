@@ -3,8 +3,8 @@ package sasps.server;
 import sasps.contracts.MetricCollector;
 import sasps.contracts.Reading;
 import sasps.contracts.Sample;
+import sasps.distribution.ObserverDistributor;
 import sasps.monitoring.demo.MetricService;
-import sasps.monitoring.demo.SampleBus;
 import sasps.monitoring.demo.SampleHistory;
 
 import java.net.URI;
@@ -17,6 +17,7 @@ import java.util.Map;
 
 import static sasps.TestSuite.check;
 import static sasps.TestSuite.constantCollector;
+import static sasps.TestSuite.expect;
 import static sasps.TestSuite.sample;
 
 public final class ServerTests {
@@ -49,12 +50,15 @@ public final class ServerTests {
 
     private static void http() throws Exception {
         SampleHistory history = new SampleHistory(2);
-        SampleBus bus = new SampleBus();
-        bus.subscribe(history);
+        ObserverDistributor bus = new ObserverDistributor();
+        bus.subscribe("history", history);
         MetricCollector collector = constantCollector();
         try (MetricService service = new MetricService(List.of(collector), bus, 1000);
              MonitorServer server = new MonitorServer("127.0.0.1", 0, history, service,
-                 Json.metadata(List.of(collector), 1000, 2, "test"))) {
+                 Json.metadata(List.of(collector), 1000, 2, "test", Map.of("event-distribution", "observer")))) {
+            server.addRoute("/extra", "text/plain; charset=utf-8", () -> "extra-ok");
+            expect(IllegalArgumentException.class, () -> server.addRoute("/extra", "text/plain", () -> ""));
+            expect(IllegalArgumentException.class, () -> server.addRoute("/metrics", "text/plain", () -> ""));
             server.start();
             HttpClient client = HttpClient.newHttpClient();
             String base = "http://127.0.0.1:" + server.port();
@@ -68,6 +72,12 @@ public final class ServerTests {
             check(get(client, base + "/metadata").body().contains("\"historyCapacity\":2"),
                 "Metadata reports the history bound");
             check(get(client, base + "/history").body().startsWith("["), "History endpoint");
+            check(get(client, base + "/metadata").body().contains("\"variants\":{\"event-distribution\":\"observer\"}"),
+                "Metadata reports selected variants");
+            HttpResponse<String> extra = get(client, base + "/extra");
+            check(extra.body().equals("extra-ok")
+                && extra.headers().firstValue("Content-Type").orElse("").startsWith("text/plain"),
+                "Registered routes are served with their content type");
             check(get(client, base + "/work?iterations=10").body().contains("\"allocatedBytes\":262144"),
                 "Real bounded allocation workload");
             check(get(client, base + "/work?iterations=0").statusCode() == 400, "Reject zero workload");

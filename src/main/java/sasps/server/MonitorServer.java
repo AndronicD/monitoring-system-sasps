@@ -9,13 +9,19 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 public final class MonitorServer implements AutoCloseable {
+    private static final Set<String> BUILT_IN =
+        Set.of("/", "/health", "/metadata", "/metrics", "/history", "/work");
     private final HttpServer server;
     private final ExecutorService executor = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(64), new ThreadPoolExecutor.CallerRunsPolicy());
@@ -23,6 +29,7 @@ public final class MonitorServer implements AutoCloseable {
     private final MetricService service;
     private final String metadata;
     private final AtomicLong workRequests = new AtomicLong();
+    private final Map<String, Route> routes = new ConcurrentHashMap<>();
 
     public MonitorServer(String bindAddress, int port, SampleHistory history, MetricService service,
                          String metadata) throws IOException {
@@ -32,6 +39,16 @@ public final class MonitorServer implements AutoCloseable {
         server = HttpServer.create(new InetSocketAddress(bindAddress, port), 32);
         server.setExecutor(executor);
         server.createContext("/", this::handle);
+    }
+
+    /**
+     * Registers an extra GET endpoint so components (alerts, benchmark probe, dashboard) can expose
+     * data without editing the dispatcher. Built-in paths cannot be replaced.
+     */
+    public void addRoute(String path, String contentType, Supplier<String> body) {
+        if (BUILT_IN.contains(path) || routes.putIfAbsent(path, new Route(contentType, body)) != null) {
+            throw new IllegalArgumentException("Route already registered: " + path);
+        }
     }
 
     public void start() {
@@ -49,7 +66,13 @@ public final class MonitorServer implements AutoCloseable {
                 send(exchange, 405, "{\"error\":\"GET only\"}");
                 return;
             }
-            switch (exchange.getRequestURI().getPath()) {
+            String path = exchange.getRequestURI().getPath();
+            Route route = routes.get(path);
+            if (route != null) {
+                send(exchange, 200, route.contentType(), route.body().get());
+                return;
+            }
+            switch (path) {
                 case "/health" -> health(exchange);
                 case "/metadata" -> send(exchange, 200, metadata);
                 case "/metrics" -> {
@@ -107,8 +130,13 @@ public final class MonitorServer implements AutoCloseable {
     }
 
     private static void send(HttpExchange exchange, int status, String body) throws IOException {
+        send(exchange, status, "application/json; charset=utf-8", body);
+    }
+
+    private static void send(HttpExchange exchange, int status, String contentType, String body)
+            throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
         exchange.sendResponseHeaders(status, bytes.length);
         exchange.getResponseBody().write(bytes);
@@ -118,5 +146,8 @@ public final class MonitorServer implements AutoCloseable {
     public void close() {
         server.stop(0);
         executor.shutdownNow();
+    }
+
+    private record Route(String contentType, Supplier<String> body) {
     }
 }

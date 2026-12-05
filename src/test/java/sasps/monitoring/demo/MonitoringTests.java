@@ -3,6 +3,7 @@ package sasps.monitoring.demo;
 import sasps.contracts.Metric;
 import sasps.contracts.MetricCollector;
 import sasps.contracts.Reading;
+import sasps.distribution.ObserverDistributor;
 
 import java.util.List;
 import java.util.Map;
@@ -20,17 +21,17 @@ public final class MonitoringTests {
     }
 
     public static void run() throws Exception {
-        busAndHistory();
+        distributionAndHistory();
         sampling();
         scheduledRecovery();
     }
 
-    private static void busAndHistory() {
-        SampleBus bus = new SampleBus();
+    private static void distributionAndHistory() {
+        ObserverDistributor bus = new ObserverDistributor();
         SampleHistory history = new SampleHistory(2);
         AtomicInteger delivered = new AtomicInteger();
-        bus.subscribe(history);
-        bus.subscribe(s -> delivered.incrementAndGet());
+        bus.subscribe("history", history);
+        bus.subscribe("probe", s -> delivered.incrementAndGet());
         bus.publish(sample(1));
         bus.publish(sample(2));
         bus.publish(sample(3));
@@ -44,9 +45,9 @@ public final class MonitoringTests {
     }
 
     private static void sampling() {
-        SampleBus bus = new SampleBus();
+        ObserverDistributor bus = new ObserverDistributor();
         SampleHistory history = new SampleHistory(2);
-        bus.subscribe(history);
+        bus.subscribe("history", history);
         MetricCollector large = fixedCollector("large.value", 3_000_000_000L);
         try (MetricService service = new MetricService(List.of(large), bus, 1000)) {
             service.sampleOnce();
@@ -61,7 +62,7 @@ public final class MonitoringTests {
         }
         MetricCollector collector = constantCollector();
         try (MetricService duplicate = new MetricService(List.of(collector, collector),
-                new SampleBus(), 100)) {
+                new ObserverDistributor(), 100)) {
             expect(IllegalStateException.class, duplicate::sampleOnce);
         }
     }
@@ -83,8 +84,8 @@ public final class MonitoringTests {
                 return Map.of("test.value", Reading.available(1));
             }
         };
-        SampleBus bus = new SampleBus();
-        bus.subscribe(s -> delivered.countDown());
+        ObserverDistributor bus = new ObserverDistributor();
+        bus.subscribe("probe", s -> delivered.countDown());
         try (MetricService service = new MetricService(List.of(failsOnce), bus, 100)) {
             service.start();
             check(delivered.await(3, TimeUnit.SECONDS), "Scheduler recovers after logged collection failure");
