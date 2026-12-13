@@ -14,6 +14,7 @@ Files:
 - [summary-quick.md](summary-quick.md) - median [IQR] per scenario and variant, with p-values
 - [results-quick.csv](results-quick.csv) - one row per run (36 runs: 4 scenarios x 3 variants x 3 runs)
 - [cpu-by-scenario.png](cpu-by-scenario.png) - process CPU per scenario (log scale)
+- [slides-m2-event-distribution.pptx](slides-m2-event-distribution.pptx) - M2 presentation slides for this comparison (Romanian)
 
 ## Results (medians over 3 runs)
 
