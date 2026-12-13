@@ -10,8 +10,11 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -20,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 public final class MonitorServer implements AutoCloseable {
     private static final Set<String> BUILT_IN =
@@ -127,11 +131,9 @@ public final class MonitorServer implements AutoCloseable {
                     send(exchange, latest == null ? 503 : 200,
                         latest == null ? "{\"error\":\"Waiting for first sample\"}" : Json.sample(latest));
                 }
-                case "/history" -> send(exchange, 200, Json.history(history.snapshot()));
+                case "/history" -> history(exchange);
                 case "/work" -> work(exchange);
-                case "/" -> send(exchange, 200,
-                    "{\"application\":\"Resource monitor M1\",\"endpoints\":[\"/health\",\"/metadata\","
-                        + "\"/metrics\",\"/history\",\"/work?iterations=500000\"]}");
+                case "/" -> send(exchange, 200, index());
                 default -> send(exchange, 404, "{\"error\":\"Unknown endpoint\"}");
             }
         } catch (IOException e) {
@@ -146,6 +148,34 @@ public final class MonitorServer implements AutoCloseable {
             + ",\"samplingError\":" + Json.quote(service.lastError())
             + ",\"workRequests\":" + workRequests.get()
             + ",\"note\":\"Per-metric availability is reported in /metrics\"}");
+    }
+
+    /** Built-in endpoints plus every route and handler registered by components, sorted. */
+    private String index() {
+        List<String> endpoints = new ArrayList<>(List.of("/health", "/metadata", "/metrics", "/history",
+            "/history?since=SEQ&limit=N", "/work?iterations=500000"));
+        endpoints.addAll(new TreeSet<>(routes.keySet()));
+        endpoints.addAll(new TreeSet<>(handlers.keySet()));
+        return endpoints.stream().map(Json::quote)
+            .collect(Collectors.joining(",", "{\"application\":\"Resource monitor\",\"endpoints\":[", "]}"));
+    }
+
+    /** {@code since} returns only samples newer than a sequence; {@code limit} keeps the newest N. */
+    private void history(HttpExchange exchange) throws IOException {
+        long since;
+        long limit;
+        try {
+            Map<String, String> params = Query.parse(exchange.getRequestURI().getRawQuery(),
+                Set.of("since", "limit"));
+            since = Query.longParam(params, "since", 0, 0, Long.MAX_VALUE);
+            limit = Query.longParam(params, "limit", history.capacity(), 1, history.capacity());
+        } catch (IllegalArgumentException e) {
+            send(exchange, 400, "{\"error\":" + Json.quote(e.getMessage()) + "}");
+            return;
+        }
+        List<Sample> samples = history.snapshot().stream().filter(s -> s.sequence() > since).toList();
+        send(exchange, 200, Json.history(samples.subList((int) Math.max(0, samples.size() - limit),
+            samples.size())));
     }
 
     private void work(HttpExchange exchange) throws IOException {
