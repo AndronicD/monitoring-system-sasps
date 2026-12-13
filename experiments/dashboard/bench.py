@@ -576,13 +576,19 @@ def cmd_static(_args):
 
 
 # --------------------------------------------------------------------------------------------
-# Analysis: descriptive comparison per run (median, IQR, % difference, verdict), tables and charts
+# Analysis: per-run comparison (median, IQR, Mann-Whitney U, verdict), tables and charts
 # --------------------------------------------------------------------------------------------
 
 COLORS = {"mvc": "#127fbf", "god": "#d64545"}
-# Verdict rule (fixed before looking at results): a variant is "better" only if its median is better
-# by at least MIN_DIFF_PCT and the two IQR ranges (middle 50 % of runs) do not overlap; else "similar".
+# Verdict rule (fixed before looking at results): a variant is "better" only if the two-sided
+# Mann-Whitney U test gives p < ALPHA and, as an effect-size filter, its median is better by at
+# least MIN_DIFF_PCT and the two IQR ranges (middle 50 % of runs) do not overlap; else "similar".
+ALPHA = 0.05
 MIN_DIFF_PCT = 1.0
+# ps and /proc report process CPU in 10 ms steps; below ~50 steps per window the quantisation
+# (identical medians, ±10 ms per run) dominates, so CPU per request is reported as not measurable.
+CPU_RESOLUTION_MS = 10
+CPU_MIN_STEPS = 50
 SERVER_METRICS = [  # (only in scenario, source, endpoint, column, label, unit, higher is better)
     (None, "latency", "status", "p50_ms", "status p50", "ms", False),
     (None, "latency", "status", "p99_ms", "status p99", "ms", False),
@@ -611,20 +617,38 @@ CLIENT_METRICS = [  # (column, label, unit, higher is better)
 ]
 
 
-def compare(family, scenario, label, unit, higher_is_better, values):
+def mann_whitney(mvc, god):
+    """Two-sided Mann-Whitney U (U of the God sample). Exact distribution when there are no ties,
+    as the M1 plan asks; with ties scipy's exact method is invalid, so the tie-corrected normal
+    approximation is used instead."""
+    from scipy.stats import mannwhitneyu
+
+    combined = np.concatenate([mvc, god])
+    if np.all(combined == combined[0]):
+        return float(mvc.size * god.size / 2), 1.0, "identical"
+    method = "exact" if np.unique(combined).size == combined.size else "asymptotic"
+    result = mannwhitneyu(god, mvc, alternative="two-sided", method=method)
+    return float(result.statistic), float(result.pvalue), method
+
+
+def compare(family, scenario, label, unit, higher_is_better, values, not_measurable=None):
     mvc, god = np.array(values.get("mvc", []), float), np.array(values.get("god", []), float)
     if not mvc.size or not god.size:
         return None
     (m25, m50, m75), (g25, g50, g75) = np.percentile(mvc, [25, 50, 75]), np.percentile(god, [25, 50, 75])
     diff_pct = (g50 - m50) / m50 * 100 if m50 else (0.0 if g50 == m50 else float("inf"))
+    u, p, method = mann_whitney(mvc, god)
     separated = m75 < g25 or g75 < m25
-    if not separated or abs(diff_pct) < MIN_DIFF_PCT:
+    if not_measurable:
+        verdict = "not measurable"
+    elif p >= ALPHA or not separated or abs(diff_pct) < MIN_DIFF_PCT:
         verdict = "similar"
     else:
         verdict = "MVC better" if (m50 > g50) == higher_is_better else "God better"
     return {"family": family, "scenario": scenario, "metric": label, "unit": unit, "runs": int(mvc.size),
             "mvc_median": float(m50), "mvc_iqr": float(m75 - m25), "god_median": float(g50),
-            "god_iqr": float(g75 - g25), "diff_pct": float(diff_pct), "verdict": verdict}
+            "god_iqr": float(g75 - g25), "diff_pct": float(diff_pct), "u": u, "p": p, "test": method,
+            "verdict": verdict, "note": not_measurable or ""}
 
 
 def by_variant(rows, column, scale=1.0, **filters):
@@ -721,14 +745,23 @@ def charts(latency, resources, runs):
 
 
 def table(results):
-    lines = ["| Scenario | Metric | MVC median [IQR] | God median [IQR] | God vs MVC | Verdict |",
-             "|---|---|---|---|---|---|"]
+    lines = ["| Scenario | Metric | MVC median [IQR] | God median [IQR] | God vs MVC | U | p | Verdict |",
+             "|---|---|---|---|---|---|---|---|"]
     for r in results:
         diff = "–" if r["diff_pct"] != r["diff_pct"] else f"{r['diff_pct']:+.1f} %"
-        verdict = r["verdict"] if r["verdict"] == "similar" else f"**{r['verdict']}**"
+        verdict = r["verdict"] if r["verdict"] in ("similar", "not measurable") else f"**{r['verdict']}**"
         lines.append(f"| {r['scenario']} | {r['metric']} | {fmt(r['mvc_median'], r['unit'])} [{fmt(r['mvc_iqr'])}] "
-                     f"| {fmt(r['god_median'], r['unit'])} [{fmt(r['god_iqr'])}] | {diff} | {verdict} |")
+                     f"| {fmt(r['god_median'], r['unit'])} [{fmt(r['god_iqr'])}] | {diff} | {r['u']:g} "
+                     f"| {r['p']:.2g} | {verdict} |")
     return "\n".join(lines)
+
+
+def cpu_not_measurable(resources, scenario):
+    window_cpu = [float(r["cpu_ms"]) for r in resources if r["scenario"] == scenario]
+    if window_cpu and float(np.median(window_cpu)) < CPU_MIN_STEPS * CPU_RESOLUTION_MS:
+        return (f"median {np.median(window_cpu):.0f} ms CPU per window = fewer than {CPU_MIN_STEPS} "
+                f"steps of the {CPU_RESOLUTION_MS} ms ps/proc resolution")
+    return None
 
 
 def cmd_analyze(_args):
@@ -740,7 +773,8 @@ def cmd_analyze(_args):
             if only in (None, scenario):
                 filters = {"scenario": scenario, **({"endpoint": endpoint} if endpoint else {})}
                 result = compare("server", scenario, label, unit, higher,
-                                 by_variant(latency if source == "latency" else resources, column, **filters))
+                                 by_variant(latency if source == "latency" else resources, column, **filters),
+                                 cpu_not_measurable(resources, scenario) if column == "cpu_ms_per_req" else None)
                 server += [result] if result else []
     client = [r for s in CLIENT_SCENARIOS for c, label, unit, higher in CLIENT_METRICS
               if (r := compare("client", s, label, unit, higher, by_variant(runs, c, scenario=s)))]
@@ -753,21 +787,23 @@ def cmd_analyze(_args):
         f"| {lang} | {metric} | {v.get('mvc', '')} | {v.get('god', '')} |" for (lang, metric), v in static_rows.items()]
     (RESULTS / "summary.md").write_text("\n\n".join([
         "# Generated results (bench.py analyze)",
-        "Medians over runs of the per-run value; IQR = spread of the middle 50 % of runs. Verdict: a variant is "
-        f"better only if its median is better by at least {MIN_DIFF_PCT:g} % and the IQR ranges do not overlap; "
-        "otherwise similar. Charts: charts/*.png.",
+        "Medians over runs of the per-run value; IQR = spread of the middle 50 % of runs; U and p = two-sided "
+        "Mann-Whitney U test of the per-run values (exact when there are no ties). Verdict: a variant is better "
+        f"only if p < {ALPHA:g}, its median is better by at least {MIN_DIFF_PCT:g} % and the IQR ranges do not "
+        "overlap; otherwise similar. CPU per request is not measurable when the window holds fewer than "
+        f"{CPU_MIN_STEPS} steps of the {CPU_RESOLUTION_MS} ms CPU clock. Charts: charts/*.png.",
         "## Server", table(server) if server else "_not run_",
         "## Browser", table(client) if client else "_not run_",
         "## Static", "\n".join(static_table) if static else "_not run_"]) + "\n")
     tally = Counter(r["verdict"] for r in server + client)
     print(f"{len(server)} server and {len(client)} browser comparisons: " +
-          ", ".join(f"{v} {tally[v]}" for v in ("MVC better", "similar", "God better")) +
+          ", ".join(f"{v} {tally[v]}" for v in ("MVC better", "similar", "God better", "not measurable")) +
           f" -> {RESULTS / 'summary.md'}")
     for r in server + client:
-        if r["verdict"] != "similar":
+        if r["verdict"] not in ("similar", "not measurable"):
             print(f"  {r['verdict']:<10} {r['family']:<6} {r['scenario']:<14} {r['metric']:<32} "
                   f"MVC {fmt(r['mvc_median'], r['unit']):>12}  God {fmt(r['god_median'], r['unit']):>12}  "
-                  f"{r['diff_pct']:+7.1f} %")
+                  f"{r['diff_pct']:+7.1f} %  p {r['p']:.2g}")
 
 
 # --------------------------------------------------------------------------------------------

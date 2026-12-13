@@ -27,35 +27,26 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class GodDashboardController implements HttpHandler {
     private final SampleHistory history;
     private final List<Metric> metrics;
-    private final Map<String, double[]> limits = new HashMap<>();
-    private final Map<String, String> directions = new HashMap<>();
+    // {warn, crit, direction (1 = above, -1 = below)} per metric. Copy-on-write like the MVC model:
+    // writes replace the immutable map, so status reads use it without a lock or a copy.
+    private volatile Map<String, double[]> limits;
     private final Map<String, byte[]> files = new ConcurrentHashMap<>();
 
     public GodDashboardController(SampleHistory history, List<Metric> metrics) {
         this.history = history;
         this.metrics = List.copyOf(metrics);
+        Map<String, double[]> initial = new HashMap<>();
         for (Metric m : metrics) {
             switch (m.id()) {
-                case "host.cpu.percent" -> {
-                    limits.put(m.id(), new double[] {70, 90});
-                    directions.put(m.id(), "above");
-                }
-                case "process.cpu.percent" -> {
-                    limits.put(m.id(), new double[] {50, 80});
-                    directions.put(m.id(), "above");
-                }
-                case "jvm.heap.used.bytes" -> {
-                    limits.put(m.id(), new double[] {48 * 1024 * 1024, 58 * 1024 * 1024});
-                    directions.put(m.id(), "above");
-                }
-                case "jvm.threads.live" -> {
-                    limits.put(m.id(), new double[] {50, 100});
-                    directions.put(m.id(), "above");
-                }
+                case "host.cpu.percent" -> initial.put(m.id(), new double[] {70, 90, 1});
+                case "process.cpu.percent" -> initial.put(m.id(), new double[] {50, 80, 1});
+                case "jvm.heap.used.bytes" -> initial.put(m.id(), new double[] {48 * 1024 * 1024, 58 * 1024 * 1024, 1});
+                case "jvm.threads.live" -> initial.put(m.id(), new double[] {50, 100, 1});
                 default -> {
                 }
             }
         }
+        limits = Map.copyOf(initial);
     }
 
     @Override
@@ -89,12 +80,7 @@ public final class GodDashboardController implements HttpHandler {
                         return;
                     }
                     Sample latest = samples.get(samples.size() - 1);
-                    Map<String, double[]> limitsCopy;
-                    Map<String, String> directionsCopy;
-                    synchronized (this) {
-                        limitsCopy = Map.copyOf(limits);
-                        directionsCopy = Map.copyOf(directions);
-                    }
+                    Map<String, double[]> rules = limits;
                     int ok = 0;
                     int warn = 0;
                     int crit = 0;
@@ -107,8 +93,8 @@ public final class GodDashboardController implements HttpHandler {
                         if (!scope.equals("all") && !m.scope().equals(scope) && !m.scope().startsWith(scope + "/")) {
                             continue;
                         }
-                        double[] limit = limitsCopy.get(m.id());
-                        String direction = directionsCopy.get(m.id());
+                        double[] limit = rules.get(m.id());
+                        String direction = limit == null ? null : limit[2] > 0 ? "above" : "below";
                         Reading reading = latest.readings().get(m.id());
                         String status;
                         if (limit == null) {
@@ -232,8 +218,9 @@ public final class GodDashboardController implements HttpHandler {
                             throw new IllegalArgumentException("Unknown metric: " + metric);
                         }
                         synchronized (this) {
-                            limits.put(metric, new double[] {warnValue, critValue});
-                            directions.put(metric, (String) direction);
+                            Map<String, double[]> next = new HashMap<>(limits);
+                            next.put(metric, new double[] {warnValue, critValue, direction.equals("above") ? 1 : -1});
+                            limits = Map.copyOf(next);
                         }
                     } else if (method.equals("DELETE")) {
                         String metric = Query.parse(query, Set.of("metric")).get("metric");
@@ -242,8 +229,12 @@ public final class GodDashboardController implements HttpHandler {
                         }
                         boolean removed;
                         synchronized (this) {
-                            removed = limits.remove(metric) != null;
-                            directions.remove(metric);
+                            removed = limits.containsKey(metric);
+                            if (removed) {
+                                Map<String, double[]> next = new HashMap<>(limits);
+                                next.remove(metric);
+                                limits = Map.copyOf(next);
+                            }
                         }
                         if (!removed) {
                             send(exchange, 404, "application/json; charset=utf-8", "no-store",
@@ -259,14 +250,13 @@ public final class GodDashboardController implements HttpHandler {
                         return;
                     }
                     List<String> items = new ArrayList<>();
-                    synchronized (this) {
-                        for (Metric m : metrics) {
-                            double[] limit = limits.get(m.id());
-                            if (limit != null) {
-                                items.add("{\"metric\":" + Json.quote(m.id()) + ",\"warn\":" + limit[0]
-                                    + ",\"crit\":" + limit[1] + ",\"direction\":"
-                                    + Json.quote(directions.get(m.id())) + "}");
-                            }
+                    Map<String, double[]> rules = limits;
+                    for (Metric m : metrics) {
+                        double[] limit = rules.get(m.id());
+                        if (limit != null) {
+                            items.add("{\"metric\":" + Json.quote(m.id()) + ",\"warn\":" + limit[0]
+                                + ",\"crit\":" + limit[1] + ",\"direction\":"
+                                + Json.quote(limit[2] > 0 ? "above" : "below") + "}");
                         }
                     }
                     send(exchange, 200, "application/json; charset=utf-8", "no-store",
