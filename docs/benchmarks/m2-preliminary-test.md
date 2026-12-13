@@ -64,8 +64,8 @@ stays primary because it is the user-visible outcome M1 promised.
   come from a 16-CPU machine; on 2-4 cores spin results are CPU-starved and not comparable.
 
 Generated 2026-12-05T20:32:41.411365Z on Mac OS X aarch64, 16 logical CPUs, Java 21.0.8.
-Tables re-rendered with Holm correction from the same raw data
-(`preliminary-results.csv`) via `BenchmarkRunner --from-csv`.
+Tables re-rendered with Holm correction from the same raw runs via `BenchmarkRunner --from-csv`
+(raw CSVs are written to `build/bench/` and not committed).
 
 Each cell is the median [IQR] over 3 runs; every run is a fresh JVM (-Xms32m -Xmx64m), 2000 ms warm-up, 5000 ms measurement window. Variants run round-robin. p-values: two-sided Mann-Whitney U, observer vs the column variant, alpha = 0.05. **Primary** metrics (Process CPU (% of one core, OS-measured), Alert latency p99 (ms)) are the pre-registered hypothesis tests: their p-values are Holm-adjusted as one family across all scenarios and contrasts, and `*` marks significance after correction. Other metrics are exploratory: raw p-values, no correction, no `*`. With fewer than 4 runs per variant the exact test cannot reach p < 0.05, so this is a preliminary sanity check, not the final evaluation.
 
