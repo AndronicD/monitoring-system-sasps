@@ -5,17 +5,28 @@ import sasps.monitoring.demo.MetricService;
 import sasps.monitoring.demo.SampleHistory;
 
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 public final class MonitorServer implements AutoCloseable {
+    private static final Set<String> BUILT_IN =
+        Set.of("/", "/health", "/metadata", "/metrics", "/history", "/work");
+    /** Prefixes only {@link #addHandler} may claim (the M2 browser dashboard owns /dashboard). */
+    private static final Set<String> RESERVED_PREFIXES = Set.of("/dashboard");
+    private static final Pattern PREFIX = Pattern.compile("(/[A-Za-z0-9_-]+)+");
     private final HttpServer server;
     private final ExecutorService executor = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(64), new ThreadPoolExecutor.CallerRunsPolicy());
@@ -23,6 +34,8 @@ public final class MonitorServer implements AutoCloseable {
     private final MetricService service;
     private final String metadata;
     private final AtomicLong workRequests = new AtomicLong();
+    private final Map<String, Route> routes = new ConcurrentHashMap<>();
+    private final Map<String, HttpHandler> handlers = new ConcurrentHashMap<>();
 
     public MonitorServer(String bindAddress, int port, SampleHistory history, MetricService service,
                          String metadata) throws IOException {
@@ -32,6 +45,52 @@ public final class MonitorServer implements AutoCloseable {
         server = HttpServer.create(new InetSocketAddress(bindAddress, port), 32);
         server.setExecutor(executor);
         server.createContext("/", this::handle);
+    }
+
+    /**
+     * Registers an extra GET endpoint so components (alerts, benchmark probe, dashboard) can expose
+     * data without editing the dispatcher. Built-in paths cannot be replaced.
+     */
+    public void addRoute(String path, String contentType, Supplier<String> body) {
+        if (BUILT_IN.contains(path) || handlerFor(path) != null || reservedPrefixOf(path) != null
+                || routes.putIfAbsent(path, new Route(contentType, body)) != null) {
+            throw new IllegalArgumentException("Route already registered: " + path);
+        }
+    }
+
+    /**
+     * Registers a full handler for {@code prefix} and everything below it ({@code /prefix} and
+     * {@code /prefix/...}, not {@code /prefixX}). Unlike {@link #addRoute} the handler sees every
+     * method, the query string and sets its own status and headers, so components with a richer API
+     * (e.g. the dashboard's PUT/DELETE thresholds) plug in here. It runs before the GET-only rule.
+     */
+    public void addHandler(String prefix, HttpHandler handler) {
+        if (!PREFIX.matcher(prefix).matches()) {
+            throw new IllegalArgumentException("Handler prefix must look like /name[/name...]: " + prefix);
+        }
+        boolean overlaps = BUILT_IN.stream().anyMatch(p -> !p.equals("/") && covers(prefix, p))
+            || routes.keySet().stream().anyMatch(p -> covers(prefix, p))
+            || handlers.keySet().stream().anyMatch(p -> covers(prefix, p) || covers(p, prefix));
+        if (overlaps || handlers.putIfAbsent(prefix, handler) != null) {
+            throw new IllegalArgumentException("Handler prefix overlaps an existing endpoint: " + prefix);
+        }
+    }
+
+    private static boolean covers(String prefix, String path) {
+        return path.equals(prefix) || path.startsWith(prefix + "/");
+    }
+
+    private HttpHandler handlerFor(String path) {
+        for (Map.Entry<String, HttpHandler> entry : handlers.entrySet()) {
+            if (covers(entry.getKey(), path)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static String reservedPrefixOf(String path) {
+        return RESERVED_PREFIXES.stream().filter(p -> covers(p, path)).findFirst().orElse(null);
     }
 
     public void start() {
@@ -44,12 +103,23 @@ public final class MonitorServer implements AutoCloseable {
 
     private void handle(HttpExchange exchange) throws IOException {
         try (exchange) {
+            String path = exchange.getRequestURI().getPath();
+            HttpHandler handler = handlerFor(path);
+            if (handler != null) {
+                handler.handle(exchange);
+                return;
+            }
             if (!exchange.getRequestMethod().equals("GET")) {
                 exchange.getResponseHeaders().set("Allow", "GET");
                 send(exchange, 405, "{\"error\":\"GET only\"}");
                 return;
             }
-            switch (exchange.getRequestURI().getPath()) {
+            Route route = routes.get(path);
+            if (route != null) {
+                send(exchange, 200, route.contentType(), route.body().get());
+                return;
+            }
+            switch (path) {
                 case "/health" -> health(exchange);
                 case "/metadata" -> send(exchange, 200, metadata);
                 case "/metrics" -> {
@@ -107,8 +177,13 @@ public final class MonitorServer implements AutoCloseable {
     }
 
     private static void send(HttpExchange exchange, int status, String body) throws IOException {
+        send(exchange, status, "application/json; charset=utf-8", body);
+    }
+
+    private static void send(HttpExchange exchange, int status, String contentType, String body)
+            throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
         exchange.sendResponseHeaders(status, bytes.length);
         exchange.getResponseBody().write(bytes);
@@ -118,5 +193,8 @@ public final class MonitorServer implements AutoCloseable {
     public void close() {
         server.stop(0);
         executor.shutdownNow();
+    }
+
+    private record Route(String contentType, Supplier<String> body) {
     }
 }

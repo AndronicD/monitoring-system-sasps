@@ -3,6 +3,7 @@ package sasps.monitoring.demo;
 import sasps.contracts.MetricCollector;
 import sasps.contracts.Reading;
 import sasps.contracts.Sample;
+import sasps.distribution.EventDistributor;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -14,16 +15,16 @@ import java.util.concurrent.TimeUnit;
 
 public final class MetricService implements AutoCloseable {
     private final List<MetricCollector> collectors;
-    private final SampleBus bus;
+    private final EventDistributor distributor;
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private final int intervalMs;
     private long sequence;
     private long previousNanos;
     private volatile String lastError;
 
-    public MetricService(List<MetricCollector> collectors, SampleBus bus, int intervalMs) {
+    public MetricService(List<MetricCollector> collectors, EventDistributor distributor, int intervalMs) {
         this.collectors = List.copyOf(collectors);
-        this.bus = bus;
+        this.distributor = distributor;
         this.intervalMs = intervalMs;
     }
 
@@ -58,7 +59,7 @@ public final class MetricService implements AutoCloseable {
         previousNanos = start;
         Sample sample = new Sample(++sequence, timestamp, actualIntervalMs,
             (System.nanoTime() - start) / 1_000_000.0, readings);
-        bus.publish(sample);
+        distributor.publish(sample);
     }
 
     public String lastError() {
