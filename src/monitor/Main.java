@@ -1,23 +1,22 @@
+package sasps.monitor;
 import sasps.monitor.collectors.*;
 import sasps.monitor.metric.MetricSample;
 import sasps.monitor.readers.*;
-import com.sun.management.OperatingSystemMXBean;
-import sasps.monitor.collectors.Collector;
-import sasps.monitor.collectors.CpuUsageCollector;
-import sasps.monitor.collectors.RamTotalCollector;
-import sasps.monitor.readers.JdkRamTotalReader;
-import sasps.monitor.readers.MxBeanCpuUsageReader;
 import sasps.monitor.services.CollectorService;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.function.Consumer;
 
 //TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or
 // click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
+public final class Main {
+    public static void main(String[] args) throws Exception {
 Consumer<List<MetricSample>> consoleListener = samples -> {
     for(MetricSample sample : samples) {
 //        System.out.printf("%s: %.2f %s\n",sample.name(),sample.value(),sample.unit());
         IO.println(sample.name()+": "+sample.value()+" "+sample.unit());
     }
 };
-void main() throws Exception{
     //TIP Press <shortcut actionId="ShowIntentionActions"/> with your caret at the highlighted text
     // to see how IntelliJ IDEA suggests fixing it.
     IO.println("Hello and welcome!");
@@ -36,9 +35,16 @@ void main() throws Exception{
     IO.println("CPU load is "+cpuUsg.collect().value());
     Collector ramTot= new RamTotalCollector(new JdkRamTotalReader());
     IO.println("RAM total is "+(long)ramTot.collect().value());
-    CollectorService collectorService = new CollectorService(List.of(cpuUsg,ramTot));
+    Collector cpuThreads = new CpuThreadsCollector(new JdkCpuThreadsReader());
+    Collector ramOccupied = new RamOccupiedCollector(new JdkRamOccupiedReader());
+    // Measure the filesystem containing the working directory, without assuming a drive letter.
+    Path diskPath = Path.of(".").toAbsolutePath();
+    Collector diskSize = new DiskSizeCollector(new JdkDiskSizeReader(diskPath));
+    Collector diskOccupied = new DiskOccupiedCollector(new JdkDiskOccupiedReader(diskPath));
+    // Physical core count and frequency are not exposed by the JDK; use OSHI for those metrics.
+    CollectorService collectorService = new CollectorService(List.of(
+            cpuUsg, ramTot, cpuThreads, ramOccupied, diskSize, diskOccupied));
     collectorService.addListener(consoleListener);
     collectorService.start();
 }
-
-        private OperatingSystemMXBean os;
+}

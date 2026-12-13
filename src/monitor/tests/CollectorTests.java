@@ -13,6 +13,7 @@ public final class CollectorTests {
         cpuPropagatesReaderFailure();
         ramPropagatesReaderFailure();
         metricSamplesHaveValueEquality();
+        checks += NewCollectorTests.runTests();
         System.out.println("PASS: " + checks + " checks");
     }
     private static void cpuSampleContainsExpectedData() throws Exception {
