@@ -41,7 +41,7 @@ Implementation techniques that are not the pattern itself are the same in both v
 explain a difference:
 
 - Server: both keep thresholds in a `volatile` immutable map replaced on each write (status reads need no
-  lock or copy) and build JSON with a single `StringBuilder` per response.
+  lock or copy) and build each JSON response in one `StringBuilder` presized to 4 KB, copied once.
 - Browser: both build the page once and update it in place, update existing Chart.js charts, skip polls
   without a new sample, and leave the threshold form alone while polling.
 
@@ -108,116 +108,118 @@ the other). The rule was fixed before the final runs.
 
 ## 4. Results (13 Dec 2026; Apple M3 Max, macOS, Zulu JDK 17.0.19, Chromium 160 headless)
 
-Overall, over 52 measured comparisons (32 server, 20 browser): **MVC better in 21, similar in 29, God
-better in 2** (both are "script time" in the browser, explained below). Values are medians over 10 runs.
+Measured on the code after the PR #7 review fixes and the rebase on PR #8. Overall, over 52 comparisons
+(32 server, 20 browser): **MVC better in 14, similar in 31, God better in 5, not measurable in 2**.
+Values are medians over 10 runs; p is the two-sided Mann-Whitney U test of the per-run values.
 
-### H1 – server: same speed, MVC uses fewer resources
+### H1 – server: same speed; MVC cheaper when reads and writes mix
 
-| Scenario | Metric | MVC | God | God vs MVC | Verdict |
-|---|---|---|---|---|---|
-| all 5 | status / history latency p50 and p99 | – | – | −13 … +11 % | similar |
-| saturation | throughput | 33,506 req/s | 34,506 req/s | +3.0 % | similar |
-| write-mix | update (PUT) p99 / read-after-write p99 | 5.23 / 7.37 ms | 4.32 / 6.62 ms | −17 / −10 % | similar |
-| idle | allocated per request | 73,792 B | 79,494 B | +7.7 % | **MVC better** |
-| nominal | allocated per request | 46,497 B | 52,082 B | +12.0 % | **MVC better** |
-| saturation | allocated per request | 34,868 B | 40,233 B | +15.4 % | **MVC better** |
-| write-mix | allocated per request | 36,837 B | 43,118 B | +17.1 % | **MVC better** |
-| write-mix | server CPU per request | 0.448 ms | 0.613 ms | +36.8 % | **MVC better** |
-| idle / nominal / saturation / burst | server CPU per request | 5.75 / 1.50 / 0.036 / 1.37 ms | 5.75 / 1.65 / 0.036 / 1.35 ms | 0 … +10 % | similar |
-| saturation | GC collections / pause per window | 1,264 / 619 ms | 1,192 / 586 ms | −6 / −5 % | similar |
+| Scenario | Metric | MVC | God | God vs MVC | p | Verdict |
+|---|---|---|---|---|---|---|
+| all 5 | status / history latency p50 and p99 | – | – | −3 … +16 % | ≥ 0.14 | similar |
+| saturation | throughput | 35,228 req/s | 35,308 req/s | +0.2 % | 0.58 | similar |
+| write-mix | update (PUT) p99 / read-after-write p99 | 4.20 / 7.15 ms | 4.10 / 7.23 ms | −2 / +1 % | ≥ 0.8 | similar |
+| write-mix | **server CPU per request** | 0.498 ms | 0.695 ms | **+39.5 %** | 1·10⁻⁵ | **MVC better** |
+| saturation / burst | server CPU per request | 0.035 / 1.32 ms | 0.035 / 1.45 ms | +0.5 / +10 % | ≥ 0.23 | similar |
+| idle / nominal | server CPU per request | – | – | – | – | not measurable |
+| idle / nominal / saturation / write-mix | allocated per request | 73.9 / 46.7 / 35.0 / 37.2 KB | 75.2 / 47.8 / 35.9 / 38.6 KB | +1.7 … +4.0 % | ≤ 2·10⁻⁴ | MVC better (small) |
+| burst | allocated per request | 81.5 KB | 91.3 KB | +12 % | 0.005 | MVC better (noisy, IQR 16 KB) |
+| saturation | GC collections / pause per window | 1,327 / 625 ms | 1,179 / 562 ms | −11 / −10 % | ≤ 1·10⁻⁴ | God better |
 
 JIT diagnostic (3 runs):
 
 | | MVC | God |
 |---|---|---|
-| nominal: compilations / compile time / largest compiled method | 22–24 / 15–21 ms / 18 KB | 1 / 17–19 ms / 159 KB |
-| write-mix: compilations / compile time / largest compiled method | 35–36 / 204–245 ms / 41 KB | 4–5 / **487–593 ms** / **190 KB**, 1–2 OSR |
+| nominal: compilations / compile time / largest compiled method | 24 / 16–18 ms / 18 KB | 1 / 12–15 ms / 154 KB |
+| write-mix: compilations / compile time / largest compiled method | 35 / 185–197 ms / 41 KB | 4–5 / **495–619 ms** / **184 KB**, 1–2 OSR |
 
 Interpretation:
 
-- **Response time and throughput do not depend on the structure.** Both run the same algorithm, the JIT
-  compiles both, and the JDK HTTP stack dominates response time; all latency and throughput comparisons
-  are within run-to-run spread.
-- **MVC allocates 8–17 % less per request.** The model owns its thresholds and keeps them as an
-  immutable map replaced on each write, so a status request reads it without a lock or a copy. The God
-  Controller keeps the same state as two parallel maps touched inline by several branches and copies both
-  on every request. Encapsulating state is what makes the cheaper approach a local change.
-- **MVC uses 27 % less CPU when reads and writes mix.** The God `handle()` is 2,822 bytes of bytecode
-  (largest MVC method: 326); under write-mix HotSpot recompiles it into one ~190 KB method several times
-  (with OSR), spending 2–3× more compile time than MVC's small methods. With read-only load the method
-  is compiled once and CPU is the same.
-- **GC is similar.** G1 sizes the heap adaptively; in an earlier run God got a 4 MB larger heap and so
-  fewer collections (checked with `-Xlog:gc+heap`); pause per collection is the same in both.
+- **Response time and throughput do not depend on the structure.** Both variants run the same algorithm
+  and the JDK HTTP stack dominates response time.
+- **MVC uses 28 % less CPU per request when reads and writes mix.** The God `handle()` is 2,822 bytes of
+  bytecode (largest MVC method: 326). When status reads and threshold writes both run through it,
+  HotSpot recompiles it into one ~184 KB method several times, with on-stack replacement, spending about
+  3× the compile time of MVC's small methods. With read-only load it is compiled once and CPU is the same.
+- **Allocation is 2–4 % lower with MVC**, consistent across scenarios. The earlier 8–17 % gap came from
+  implementation details (state copied per request, an unsized `StringBuilder`); with those made
+  identical (§2, §6) a small structural remainder is left. It is not escape analysis: disabling it in
+  both variants (`-XX:-DoEscapeAnalysis`) leaves the gap unchanged.
+- **GC: fewer collections for God is a JVM sizing effect**, not a design advantage: G1 sizes the heap
+  adaptively and gave the God JVM a larger heap and eden (checked with `-Xlog:gc+heap`); pause per
+  collection is the same. M3 repeats this with a fixed young generation (`-Xmn`).
 
-### H2 – browser: MVC is clearly cheaper and behaves correctly
+### H2 – browser: MVC updates less of the page and takes less main-thread time
 
 | Per update with a new sample | MVC (4 / 19 charts) | God (4 / 19 charts) | God vs MVC | Verdict |
 |---|---|---|---|---|
-| main-thread task time | 6.2 / 12.3 ms | 12.0 / 23.7 ms | **+92 % / +93 %** | MVC better |
-| layouts | 1 / 1 | 12 / 57 | ×12 / ×57 | MVC better |
-| style recalculations | 2.1 / 2.9 | 12 / 57 | ×6 / ×20 | MVC better |
-| DOM mutation records | 7.9 / 10.4 | 57 / 267 | ×7 / ×26 | MVC better |
-| DOM nodes inserted | 7.9 / 10.4 | 306 / 396 | ×39 / ×38 | MVC better |
-| JS heap after GC | 3.47 / 6.12 MiB | 3.60 / 6.35 MiB | +4 % / +4 % | MVC better |
-| keystrokes kept while typing a threshold | 100 % / 100 % | 11 % / 17 % | −89 % / −83 % | MVC better |
-| threshold input keeps focus | 10 of 10 runs | 0 of 10 runs | | MVC better |
-| script time | 4.1 / 9.2 ms | 0.6 / 0.7 ms | −85 % / −92 % | God better |
+| main-thread task time | 6.96 / 11.9 ms | 8.21 / 13.7 ms | **+18 % / +15 %** | MVC better (p ≤ 2·10⁻⁴) |
+| DOM mutation records | 8.2 / 10.6 | 109 / 124 | ×13 / ×12 | MVC better |
+| DOM nodes inserted | 8.2 / 10.6 | 88 / 103 | ×11 / ×10 | MVC better |
+| style recalculations | 2.1 / 2.8 | 3 / 11 | +44 % / ×3.9 | MVC better |
+| layouts | 1 / 1 | 1 / 1 | | similar |
+| keystrokes kept / focus kept while typing a threshold | 100 % / 10 of 10 | 100 % / 10 of 10 | | similar |
+| JS heap after GC | 3.50 / 6.12 MiB | 3.46 / 6.10 MiB | −1 % / −0.4 % | God better / similar |
+| script time (CDP `ScriptDuration`) | 4.7 / 9.2 ms | 0.7 / 0.9 ms | −85 % / −90 % | God better (see below) |
 | long tasks (> 50 ms) | 0 | 0 | | similar |
 
 Interpretation:
 
-- **Separation enables targeted updates.** MVC views get change events from the model and write only the
-  text and status classes that actually changed, plus new points into the existing charts: about 8–10 DOM
-  mutations and one layout per update. The God Controller has no notion of "what changed": it rebuilds
-  the page and re-creates every chart, so its cost grows with the page (57 forced layouts per update
-  with 19 charts, one per new canvas). Total main-thread time per update is about half with MVC.
-- **Script time is the one God "win", and it is misleading.** God runs little JavaScript because the work
-  moves into HTML parsing, layout and style recalculation, which is not script time. MVC's script time is
-  mostly Chart.js redrawing existing charts. Main-thread task time includes everything and is the measure
-  that matters.
-- **The anti-pattern causes a functional defect, not only a slowdown.** Re-rendering destroys the input
-  being edited: with the usual work-around the text survives but focus does not, so only the first
-  keystroke lands. Fixing it inside the God Controller means more special cases in the same function.
+- **Change notification is what MVC adds in the browser.** Both clients now update the page in place,
+  so layouts and input focus are the same. MVC views get "what changed" from the model and write about
+  8–11 DOM changes per update; the God module has no model, so it rewrites every card field (109–124
+  mutation records) and causes more style recalculation. Total main-thread time per update is 13–15 %
+  lower with MVC.
+- **Script time points the other way and is not explained yet.** Chrome attributes much more of MVC's
+  update to "script" than God's, although total main-thread time is lower for MVC; the attribution
+  between categories differs, and we use total main-thread time as the measure. Profiling both with a
+  DevTools trace is an M3 item.
+- With the earlier full-rebuild God client, MVC was about 2× faster and the God page lost input focus;
+  that gap came from full re-rendering, not from the God Controller, and is no longer claimed.
 
 ### H3 – maintainability: same logic, concentrated vs distributed
 
 | | Java MVC | Java God | JS MVC | JS God |
 |---|---|---|---|---|
 | files / types | 3 / 9 | 1 / 1 | 3 / 7 | 1 / 0 |
-| NLOC | 453 | 321 | 486 | 236 |
-| functions | 29 | 3 | 99 | 32 |
-| total cyclomatic complexity | 88 | 87 | 173 | 90 |
-| **max CCN of one function** | 8 | **80** | 10 | **29** |
-| **longest function (NLOC)** | 30 | **259** | 38 | **76** |
-| functions with CCN > 10 | 0 | 1 | 0 | 1 |
-| CK: max WMC / RFC of a class | 33 / 54 | 87 / 70 | | |
+| NLOC | 453 | 309 | 486 | 265 |
+| functions | 29 | 3 | 99 | 29 |
+| total cyclomatic complexity | 88 | 92 | 173 | 83 |
+| **max CCN of one function** | 8 | **85** | 10 | 9 |
+| **longest function (NLOC)** | 30 | **258** | 38 | 36 |
+| CK: max WMC / RFC of a class | 33 / 54 | 92 / 70 | | |
 
-Total complexity of the Java code is the same (88 vs 87), because both implement the same logic. MVC
-spreads it so that no function exceeds CCN 8–10; the God Controller concentrates it in one function with
-CCN 80, far above the usual limit of 10–15 for code that can be tested and changed safely. MVC needs more
-code (+41 % Java, about ×2 JS NLOC: interfaces between layers, wiring, value types). Whether that pays off
-when features are added is the M3 change-effort experiment.
+On the server the God Controller concentrates almost all logic in one function with CCN 85, far above
+the usual limit of 10–15 for code that is tested and changed safely; MVC spreads the same total
+complexity (88 vs 92) so that no function exceeds CCN 8, at the price of +47 % lines. In the browser the
+in-place God client is split into functions too, so per-function complexity is similar; the difference
+is structural: one module that owns all state and reaches into the DOM by selector, vs a model, views and
+a controller connected by events. Whether that pays off when features are added is the M3 change-effort
+experiment.
 
 ### Answer to the M1 hypothesis
 
-MVC is better overall, by different amounts in different areas:
+MVC is better in some areas and similar in the others; nowhere is it meaningfully worse:
 
-- **Browser: clearly better.** About half the main-thread time per update, 12–57× fewer layouts, and
-  correct input handling while the page refreshes.
-- **Server resources: somewhat better.** 8–17 % less memory allocated per request in every steady
-  scenario and 27 % less CPU when reads and writes mix.
+- **Browser: better.** 13–15 % less main-thread time per update and about 12× fewer DOM changes, because
+  the model tells views what changed.
+- **Server resources: better under mixed load.** 28 % less CPU when reads and writes mix (JIT cost of the
+  God method), and 2–4 % less allocation.
 - **Server response time and throughput: similar.** Using MVC on the server costs nothing in speed.
-- **Code structure: better distributed.** The same total complexity, but no function above CCN 8–10,
-  instead of one function with CCN 80. MVC needs more lines of code.
+- **Code structure: better distributed on the server** (max CCN 8 vs 85); similar per-function
+  complexity in the browser. MVC needs more lines of code.
 
 ## 5. Limitations
 
 - One laptop, not isolated; load generator and server share the machine.
-- Idle/nominal CPU per request is coarse (10 ms `ps` resolution, ~20 requests per idle window).
+- Idle/nominal CPU per request is below the 10 ms clock resolution (reported as not measurable).
 - JFR allocation counters are sampled each second, so window edges are approximate (same for both).
 - Headless Chromium has no GPU compositing; absolute browser times differ from a desktop browser.
+- About 50 comparisons at α = 0.05 without correction: a few "better" verdicts could be chance; the
+  ones discussed above have p ≤ 0.005 and consistent effects across scenarios.
 - One implementation per variant, by one author; static metrics are one snapshot; CK ignores records.
-- The JIT explanation is from one JDK (17) on one OS.
+- The JIT explanation is from one JDK (17) on one OS; the browser run used the server before the last
+  God JSON-builder fix, which does not change the API output the browser sees.
 
 ## 6. Problems met and changes to the plan
 
@@ -240,9 +242,11 @@ Problems (all fixed before the final runs):
   constant method sets, immutable copy-on-write state) before the final runs. The JSON output did not
   change (contract tests).
 - Review of PR #7 found that the comparison still mixed in factors other than the pattern: the MVC model
-  had the copy-on-write state but the God server did not (it explained most of the earlier "8–17 % less
-  allocation" result), and the God browser client rebuilt the whole page while MVC patched it. Both God
-  variants now use the same techniques (§2) and all experiments were re-run.
+  had the copy-on-write state but the God server did not, and the God browser client rebuilt the whole
+  page while MVC patched it. Both God variants now use the same techniques (§2). While checking the
+  remaining allocation gap we also found that God grew an unsized `StringBuilder` and copied the
+  response twice, while MVC presized it to 4 KB; that detail caused most of the earlier "8–17 % less
+  allocation" result and was aligned too. All experiments were re-run.
 - PR #8 (event distribution) merged first and introduced the shared variant registry, `EventDistributor`
   and `MonitorServer.addHandler`; the dashboard now registers as `--variant dashboard=mvc|god`, mounts
   on `/dashboard` with `addHandler`, and the experiments were re-run on that base.
@@ -267,9 +271,10 @@ Changes compared with M1:
    panel of status transitions, rate-of-change threshold rule, new metric with its own formatter);
    measure files/functions touched, lines changed, change scattering, CCN growth, test changes.
 2. Robustness: second machine or Linux container, JDK 21 for the JIT result, fixed young generation
-   (`-Xmn`) so GC counts compare like for like, a long session for memory growth, and an ablation that
-   splits the God `handle()` into private methods without changing its responsibilities (method size vs
-   God Controller).
+   (`-Xmn`) so GC counts compare like for like, a long session for memory growth, a DevTools trace of
+   one browser update in each variant (to explain the script-time split), and an ablation that splits the
+   God `handle()` into private methods without changing its responsibilities (method size vs God
+   Controller).
 3. Integration: alerts from the Observer/Notifier component on the dashboard; collectors from the
    Abstract Factory shown without dashboard changes.
 4. Final run of all scenarios and the comparative report.
