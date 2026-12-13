@@ -38,6 +38,10 @@ public final class StatsTests {
         check(Stats.mannWhitney(new double[] {7, 7}, new double[] {7, 7}).p() == 1, "Identical groups give p = 1");
         check(Double.isNaN(Stats.mannWhitney(new double[0], new double[] {1}).p()), "Empty group gives no p");
         check(close(Stats.normalCdf(1.959964), 0.975) && close(Stats.normalCdf(0), 0.5), "Normal CDF");
+        double[] holm = Stats.holm(new double[] {0.01, 0.04, 0.03, Double.NaN, 0.005});
+        check(close(holm[0], 0.03) && close(holm[1], 0.06) && close(holm[2], 0.06) && Double.isNaN(holm[3])
+            && close(holm[4], 0.02), "Holm step-down adjustment is monotone and skips NaN");
+        check(close(Stats.holm(new double[] {0.6, 0.7})[0], 1.0), "Holm caps adjusted p at 1");
     }
 
     private static boolean close(double actual, double expected) {

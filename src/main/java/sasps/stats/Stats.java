@@ -34,6 +34,30 @@ public final class Stats {
     }
 
     /**
+     * Holm-Bonferroni step-down adjusted p-values, in input order. NaN entries are not part of the
+     * family and stay NaN. Compare the adjusted values directly with alpha.
+     */
+    public static double[] holm(double[] p) {
+        Integer[] order = new Integer[p.length];
+        int m = 0;
+        for (int i = 0; i < p.length; i++) {
+            if (!Double.isNaN(p[i])) {
+                order[m++] = i;
+            }
+        }
+        Integer[] family = Arrays.copyOf(order, m);
+        Arrays.sort(family, (x, y) -> Double.compare(p[x], p[y]));
+        double[] adjusted = new double[p.length];
+        Arrays.fill(adjusted, Double.NaN);
+        double running = 0;
+        for (int k = 0; k < m; k++) {
+            running = Math.max(running, Math.min(1, (m - k) * p[family[k]]));
+            adjusted[family[k]] = running;
+        }
+        return adjusted;
+    }
+
+    /**
      * Two-sided Mann-Whitney U test. Uses the exact null distribution for samples without ties
      * (each n <= 30), an exact permutation over tied ranks when n1 + n2 <= 20, otherwise the normal
      * approximation with tie and continuity corrections.

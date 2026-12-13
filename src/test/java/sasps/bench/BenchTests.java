@@ -2,6 +2,8 @@ package sasps.bench;
 
 import sasps.contracts.Reading;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static sasps.TestSuite.check;
@@ -30,6 +32,27 @@ public final class BenchTests {
         check(BenchmarkRunner.parseCpuTime("0:01.50") == 1_500_000_000L, "ps cputime mm:ss.ss");
         check(BenchmarkRunner.parseCpuTime("1:02:03") == 3_723_000_000_000L, "ps cputime hh:mm:ss");
         check(BenchmarkRunner.parseCpuTime("1-00:00:00") == 86_400_000_000_000L, "ps cputime with days");
+        summary();
+    }
+
+    private static void summary() {
+        List<Map<String, String>> rows = new ArrayList<>();
+        for (BenchmarkRunner.Variant variant : BenchmarkRunner.VARIANTS) {
+            boolean pattern = variant == BenchmarkRunner.VARIANTS.get(0);
+            for (int run = 1; run <= 10; run++) {
+                rows.add(Map.of("scenario", "idle", "variant", variant.name(), "cpuSource", "ps",
+                    "externalCpuPercentOfCore", Integer.toString((pattern ? 0 : 100) + run),
+                    "liveThreads", Integer.toString((pattern ? 0 : 100) + run)));
+            }
+        }
+        String md = BenchmarkRunner.summary(rows, BenchmarkRunner.SCENARIOS.subList(0, 1), "test",
+            new BenchmarkRunner.Preset(10, 0, 30_000));
+        String cpu = md.lines().filter(l -> l.startsWith("| **Process CPU")).findFirst().orElse("");
+        String threads = md.lines().filter(l -> l.startsWith("| Live threads")).findFirst().orElse("");
+        check(cpu.contains("(primary, Holm)") && cpu.endsWith("0.0000* | 0.0000* |"),
+            "Primary metrics report Holm-adjusted p and mark significance");
+        check(threads.endsWith("0.0000 | 0.0000 |"), "Exploratory metrics report raw p without a significance mark");
+        check(md.contains("about 0.03% of a core"), "Summary states the ps CPU resolution for the window");
     }
 
     private static double spike(SyntheticCollector synthetic) {

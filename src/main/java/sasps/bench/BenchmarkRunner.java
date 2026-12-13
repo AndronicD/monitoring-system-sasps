@@ -42,12 +42,18 @@ public final class BenchmarkRunner {
     record Preset(int runs, long warmupMs, long windowMs) {
     }
 
-    /** Metrics compared in the summary: report key, label, whether lower is better. */
+    /**
+     * Pre-registered primary metrics (the M1 hypothesis): their p-values are Holm-corrected as one
+     * family across scenarios and contrasts. Every other metric is exploratory and reported uncorrected.
+     */
+    static final List<String> PRIMARY = List.of("externalCpuPercentOfCore", "alertP99Ms");
+
+    /** Metrics compared in the summary: report key, label. */
     private static final List<String[]> METRICS = List.of(
         new String[] {"externalCpuPercentOfCore", "Process CPU (% of one core, OS-measured)"},
+        new String[] {"alertP99Ms", "Alert latency p99 (ms)"},
         new String[] {"samplesPerSecond", "Achieved sample rate (samples/s)"},
         new String[] {"alertP50Ms", "Alert latency p50 (ms)"},
-        new String[] {"alertP99Ms", "Alert latency p99 (ms)"},
         new String[] {"alertsMissed", "Alerts missed"},
         new String[] {"samplesMissed", "Samples missed by subscribers"},
         new String[] {"deliveryP99Us", "Delivery latency p99 (us)"},
@@ -87,15 +93,18 @@ public final class BenchmarkRunner {
         Path out = Path.of("build", "bench");
         List<String> onlyScenarios = new ArrayList<>();
         Integer runsOverride = null;
+        Path fromCsv = null;
         for (int i = 0; i < args.length; i += 2) {
             if (i + 1 == args.length) {
-                throw new IllegalArgumentException("Expected --preset quick|full --out DIR --scenario NAME --runs N");
+                throw new IllegalArgumentException(
+                    "Expected --preset quick|full --out DIR --scenario NAME --runs N --from-csv FILE");
             }
             switch (args[i]) {
                 case "--preset" -> presetName = args[i + 1];
                 case "--out" -> out = Path.of(args[i + 1]);
                 case "--scenario" -> onlyScenarios.add(args[i + 1]);
                 case "--runs" -> runsOverride = Integer.parseInt(args[i + 1]);
+                case "--from-csv" -> fromCsv = Path.of(args[i + 1]);
                 default -> throw new IllegalArgumentException("Unknown option: " + args[i]);
             }
         }
@@ -112,6 +121,13 @@ public final class BenchmarkRunner {
             throw new IllegalArgumentException("No scenario matches " + onlyScenarios);
         }
         Files.createDirectories(out.resolve("logs"));
+        if (fromCsv != null) {
+            List<Map<String, String>> rows = readCsv(fromCsv);
+            Path summary = out.resolve("summary-" + presetName + ".md");
+            Files.writeString(summary, summary(rows, scenarios, presetName, preset), StandardCharsets.UTF_8);
+            System.out.println("Re-rendered " + fromCsv + " (" + rows.size() + " runs) into " + summary);
+            return;
+        }
 
         List<Map<String, String>> results = new ArrayList<>();
         int total = scenarios.size() * preset.runs() * VARIANTS.size();
@@ -167,6 +183,7 @@ public final class BenchmarkRunner {
             row.put("run", Integer.toString(run));
             row.put("externalCpuPercentOfCore", cpuStart < 0 || cpuEnd < 0 ? "NaN"
                 : format(100.0 * (cpuEnd - cpuStart) / (wallEnd - wallStart)));
+            row.put("cpuSource", process.toHandle().info().totalCpuDuration().isPresent() ? "ProcessHandle" : "ps");
             row.put("samplesPerSecond", format(1000.0 * parse(report.getProperty("samplesPublished"))
                 / parse(report.getProperty("windowMs"))));
             for (String key : report.stringPropertyNames().stream().sorted().toList()) {
@@ -247,6 +264,24 @@ public final class BenchmarkRunner {
         return text.toString();
     }
 
+    static List<Map<String, String>> readCsv(Path file) throws IOException {
+        List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+        String[] columns = lines.get(0).split(",", -1);
+        List<Map<String, String>> rows = new ArrayList<>();
+        for (String line : lines.subList(1, lines.size())) {
+            if (line.isBlank()) {
+                continue;
+            }
+            String[] cells = line.split(",", -1);
+            Map<String, String> row = new LinkedHashMap<>();
+            for (int i = 0; i < columns.length; i++) {
+                row.put(columns[i], i < cells.length ? cells[i] : "");
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
     static String summary(List<Map<String, String>> rows, List<Scenario> scenarios, String presetName,
                           Preset preset) {
         StringBuilder md = new StringBuilder();
@@ -258,12 +293,51 @@ public final class BenchmarkRunner {
         md.append(String.format(Locale.ROOT,
             "Each cell is the median [IQR] over %d runs; every run is a fresh JVM (%s), %d ms warm-up, "
                 + "%d ms measurement window. Variants run round-robin. p-values: two-sided Mann-Whitney U, "
-                + "observer vs the column variant, alpha = %.2f (`*` = significant).%s\n\n",
+                + "observer vs the column variant, alpha = %.2f. **Primary** metrics (%s) are the "
+                + "pre-registered hypothesis tests: their p-values are Holm-adjusted as one family across "
+                + "all scenarios and contrasts, and `*` marks significance after correction. Other metrics "
+                + "are exploratory: raw p-values, no correction, no `*`.%s\n\n",
             preset.runs(), String.join(" ", JVM_FLAGS), preset.warmupMs(), preset.windowMs(), ALPHA,
+            String.join(", ", METRICS.stream().filter(m -> PRIMARY.contains(m[0])).map(m -> m[1]).toList()),
             preset.runs() < 4 ? " With fewer than 4 runs per variant the exact test cannot reach p < 0.05, "
                 + "so this is a preliminary sanity check, not the final evaluation." : ""));
+        if (rows.stream().anyMatch(r -> "ps".equals(r.get("cpuSource")))) {
+            md.append(String.format(Locale.ROOT,
+                "CPU was read with `ps` (ProcessHandle had no CPU time for the child). macOS `ps` reports "
+                    + "10 ms steps, i.e. about %.2f%% of a core over this window; differences of that size "
+                    + "are quantisation, not signal.\n\n", 100.0 * 10 / preset.windowMs()));
+        }
         List<String> names = VARIANTS.stream().map(Variant::name).toList();
         String pattern = names.get(0);
+
+        Map<String, Map<String, double[]>> cells = new LinkedHashMap<>();
+        Map<String, Stats.MannWhitney> tests = new LinkedHashMap<>();
+        for (Scenario scenario : scenarios) {
+            for (String[] metric : METRICS) {
+                Map<String, double[]> values = new LinkedHashMap<>();
+                for (String name : names) {
+                    values.put(name, rows.stream()
+                        .filter(r -> r.get("scenario").equals(scenario.name()) && r.get("variant").equals(name))
+                        .mapToDouble(r -> parse(r.get(metric[0]))).filter(v -> !Double.isNaN(v)).toArray());
+                }
+                cells.put(scenario.name() + "|" + metric[0], values);
+                for (String name : names.subList(1, names.size())) {
+                    double[] a = values.get(pattern);
+                    double[] b = values.get(name);
+                    if (a.length > 0 && b.length > 0) {
+                        tests.put(scenario.name() + "|" + metric[0] + "|" + name, Stats.mannWhitney(a, b));
+                    }
+                }
+            }
+        }
+        List<String> primaryKeys = tests.keySet().stream()
+            .filter(k -> PRIMARY.contains(k.split("\\|")[1])).toList();
+        double[] adjusted = Stats.holm(primaryKeys.stream().mapToDouble(k -> tests.get(k).p()).toArray());
+        Map<String, Double> holm = new LinkedHashMap<>();
+        for (int i = 0; i < primaryKeys.size(); i++) {
+            holm.put(primaryKeys.get(i), adjusted[i]);
+        }
+
         for (Scenario scenario : scenarios) {
             md.append("## ").append(scenario.name()).append(" - ").append(scenario.description()).append("\n\n");
             md.append("| Metric |");
@@ -273,27 +347,22 @@ public final class BenchmarkRunner {
             md.append("\n|---|");
             md.append("---|".repeat(2 * names.size() - 1)).append('\n');
             for (String[] metric : METRICS) {
-                Map<String, double[]> values = new LinkedHashMap<>();
-                for (String name : names) {
-                    values.put(name, rows.stream()
-                        .filter(r -> r.get("scenario").equals(scenario.name()) && r.get("variant").equals(name))
-                        .mapToDouble(r -> parse(r.get(metric[0]))).filter(v -> !Double.isNaN(v)).toArray());
-                }
-                md.append("| ").append(metric[1]).append(" |");
+                boolean primary = PRIMARY.contains(metric[0]);
+                Map<String, double[]> values = cells.get(scenario.name() + "|" + metric[0]);
+                md.append("| ").append(primary ? "**" + metric[1] + "** (primary, Holm)" : metric[1]).append(" |");
                 for (double[] v : values.values()) {
                     md.append(v.length == 0 ? " n/a |" : " " + format(Stats.median(v)) + " ["
                         + format(Stats.iqr(v)) + "] |");
                 }
                 for (String name : names.subList(1, names.size())) {
-                    double[] a = values.get(pattern);
-                    double[] b = values.get(name);
-                    if (a.length == 0 || b.length == 0) {
+                    String key = scenario.name() + "|" + metric[0] + "|" + name;
+                    Stats.MannWhitney test = tests.get(key);
+                    if (test == null) {
                         md.append(" n/a |");
                         continue;
                     }
-                    Stats.MannWhitney test = Stats.mannWhitney(a, b);
-                    md.append(' ').append(format(test.p())).append(test.significant(ALPHA) ? "*" : "")
-                        .append(" |");
+                    double p = primary ? holm.get(key) : test.p();
+                    md.append(' ').append(format(p)).append(primary && p < ALPHA ? "*" : "").append(" |");
                 }
                 md.append('\n');
             }

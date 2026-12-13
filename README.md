@@ -47,8 +47,13 @@ do not know which one runs. `/metadata` reports the selected variants.
 
 **Adding your component (teammates):** register it in `config/Options.VARIANTS`
 (first option is the pattern/default), read the choice with `options.variant("your-component")`
-in `Main`, and expose extra endpoints with `MonitorServer.addRoute(path, contentType, body)`
-instead of editing the dispatcher. Add your variants to `bench/BenchmarkRunner.VARIANTS`
+in `Main`, and expose extra endpoints instead of editing the dispatcher:
+`MonitorServer.addRoute(path, contentType, body)` for a plain GET endpoint at one exact path, or
+`MonitorServer.addHandler(prefix, httpHandler)` for a whole subtree (`/prefix` and `/prefix/...`)
+that needs other methods, query strings or its own status codes. Handlers run before the
+GET-only rule. `/dashboard` is reserved for a handler: the browser dashboard (PR #7) should
+register `"dashboard", List.of("mvc", "god")` in `Options.VARIANTS`, be selected with
+`--variant dashboard=mvc|god`, and mount itself with `addHandler("/dashboard", ...)`. Add your variants to `bench/BenchmarkRunner.VARIANTS`
 and metrics to its report if you want them in the benchmark tables.
 
 ## Test
@@ -95,11 +100,17 @@ collector, so sampling cost does not cap the rate; on macOS the network collecto
 (delivery latency, missed samples, alert p50/p95/p99, missed alerts, allocations, GC, heap,
 threads). It writes `build/bench/results-<preset>.csv` and `summary-<preset>.md` with
 median [IQR] per scenario and variant and a two-sided Mann-Whitney U test (alpha 0.05) of
-the pattern against each alternative.
+the pattern against each alternative. Two metrics are **primary** (pre-registered): process
+CPU and alert latency p99. Their p-values are Holm-adjusted as one family across scenarios
+and contrasts; all other metrics are exploratory, with raw p-values. Alert latency includes
+the wait for the next sample; delivery latency (publish to subscriber) isolates the
+distribution cost. The summary notes when CPU came from `ps` (10 ms steps on macOS) instead
+of `ProcessHandle`. `--from-csv FILE` re-renders a summary from saved raw results without
+running anything.
 
 | Scenario | Sampling | Load | Spikes |
 |---|---|---|---|
-| idle | 1000 ms | none | none |
+| idle | 1000 ms | none | none (CPU only; no alert latency) |
 | nominal | 100 ms | none | every 300 ms |
 | high-frequency | 5 ms | synthetic collector only, 100 metrics | every 20 ms |
 | burst | 1 ms | synthetic collector only, 200 metrics, 4 extra subscribers | every 4 ms |
@@ -124,21 +135,22 @@ Preliminary results: [docs/benchmarks/preliminary.md](docs/benchmarks/preliminar
 ## Docker
 
 Both images run this same demo and reuse `scripts/build.sh` and `scripts/run.sh`.
-Both use build context **the repository root** and bind `0.0.0.0` so the published
-port is reachable.
+Both use build context **the repository root** and bind `0.0.0.0` inside the container
+so the published port is reachable. Publish it on `127.0.0.1` as below: the server has
+no authentication, so `-p 8080:8080` would expose it to the whole network.
 
 `Dockerfile` - main project deployment. Multi-stage JDK build, JRE runtime with only
 the jar.
 
     docker build -t sasps-monitor .
-    docker run --rm -p 8080:8080 sasps-monitor
+    docker run --rm -p 127.0.0.1:8080:8080 sasps-monitor
     curl -sS http://127.0.0.1:8080/health
 
 `demo/Dockerfile` - demo-specific deployment. Adds Python and `traffic/`, so the
 smoke check and the Java tests also run inside the container.
 
     docker build -f demo/Dockerfile -t sasps-monitor-demo .
-    docker run --rm -p 8080:8080 sasps-monitor-demo
+    docker run --rm -p 127.0.0.1:8080:8080 sasps-monitor-demo
     docker run --rm sasps-monitor-demo python3 traffic/demo.py
     docker run --rm sasps-monitor-demo bash scripts/test.sh
 
@@ -158,7 +170,7 @@ are unaffected.
       config/             Options (CLI parsing, variant registry)
       bench/              SyntheticCollector, BenchProbe (/bench endpoints), BenchmarkRunner (harness)
       stats/              Percentiles, IQR, Mann-Whitney U
-      server/             MonitorServer (endpoints, addRoute, workload), Json (responses)
+      server/             MonitorServer (endpoints, addRoute/addHandler, workload), Json (responses)
       Main.java           Startup wiring
     src/test/java/sasps/  TestSuite entry point plus one test class per package
     traffic/              Bounded traffic generator and smoke checks

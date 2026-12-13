@@ -59,6 +59,19 @@ public final class ServerTests {
             server.addRoute("/extra", "text/plain; charset=utf-8", () -> "extra-ok");
             expect(IllegalArgumentException.class, () -> server.addRoute("/extra", "text/plain", () -> ""));
             expect(IllegalArgumentException.class, () -> server.addRoute("/metrics", "text/plain", () -> ""));
+            expect(IllegalArgumentException.class, () -> server.addRoute("/dashboard", "text/plain", () -> ""));
+            expect(IllegalArgumentException.class, () -> server.addRoute("/dashboard/x", "text/plain", () -> ""));
+            server.addHandler("/dashboard", exchange -> {
+                byte[] reply = (exchange.getRequestMethod() + " " + exchange.getRequestURI()).getBytes();
+                exchange.sendResponseHeaders(201, reply.length);
+                exchange.getResponseBody().write(reply);
+            });
+            expect(IllegalArgumentException.class, () -> server.addHandler("/dashboard", exchange -> { }));
+            expect(IllegalArgumentException.class, () -> server.addHandler("/dashboard/api", exchange -> { }));
+            expect(IllegalArgumentException.class, () -> server.addHandler("/metrics", exchange -> { }));
+            expect(IllegalArgumentException.class, () -> server.addHandler("/extra", exchange -> { }));
+            expect(IllegalArgumentException.class, () -> server.addHandler("/", exchange -> { }));
+            expect(IllegalArgumentException.class, () -> server.addHandler("/a/", exchange -> { }));
             server.start();
             HttpClient client = HttpClient.newHttpClient();
             String base = "http://127.0.0.1:" + server.port();
@@ -91,6 +104,12 @@ public final class ServerTests {
                 .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
             check(response.statusCode() == 405, "Reject unsupported HTTP methods");
             check(response.headers().firstValue("Allow").orElse("").equals("GET"), "Allow header");
+            HttpResponse<String> put = client.send(HttpRequest.newBuilder(URI.create(base + "/dashboard/api/x?a=1"))
+                .PUT(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            check(put.statusCode() == 201 && put.body().equals("PUT /dashboard/api/x?a=1"),
+                "Prefix handlers get any method, the query and set their own status");
+            check(get(client, base + "/dashboard").statusCode() == 201, "Prefix handler serves the prefix itself");
+            check(get(client, base + "/dashboardX").statusCode() == 404, "Prefix handler does not match /prefixX");
         }
     }
 
