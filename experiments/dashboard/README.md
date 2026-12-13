@@ -26,26 +26,36 @@ H3 is a single snapshot per variant in M2; the change-effort experiment is plann
 
 ## 2. The two variants (the single factor)
 
-One jar, `--variant dashboard=mvc|god` (registered in `Options.VARIANTS`). Everything else is shared: collectors, sampler, history, existing
-endpoints, JVM flags, page, CSS, Chart.js and formatting helpers.
+One jar, `--variant dashboard=mvc|god` (registered in `Options.VARIANTS`). Everything else is shared:
+collectors, sampler, event distributor, history, existing endpoints, JVM flags, page, CSS, Chart.js
+and formatting helpers.
 
 | | MVC | God Controller |
 |---|---|---|
 | Server (Java) | `DashboardModel` (thresholds, status rules), `DashboardView` (JSON, static files), `DashboardController` (HTTP → model → view) | `GodDashboardController`: routing, validation, state, rules, JSON and static files in one class; `handle()` is 259 lines |
-| Browser (JS) | `model.js` (state + change events, API gateway), `view.js` (5 views, each patches only what changed), `controller.js` (intents, polling) | `god/controller.js`: one module that rebuilds the page from one HTML string on every update and re-binds all handlers |
+| Browser (JS) | `model.js` (state + change events, API gateway), `view.js` (5 views, each patches only what changed), `controller.js` (intents, polling) | `god/controller.js`: one module that owns all state, fetches, filters, builds the page once and updates it in place by selector |
 
 Fairness rules: same features, algorithms, validation order and error messages; the JSON API is
-**byte-identical** (`DashboardTests` runs one contract against both and compares full transcripts);
-both clients skip re-rendering when no new sample arrived; the God client uses the common work-around
-of copying form values into state, but gets no special code to restore focus. What follows from the
-structure itself is kept, because that is what is measured:
+**byte-identical** (`DashboardTests` runs one contract against both and compares full transcripts).
+Implementation techniques that are not the pattern itself are the same in both variants, so they cannot
+explain a difference:
 
-- Browser: MVC views patch only the DOM nodes whose text or status changed; the God client rebuilds
-  the page.
-- Server: the MVC model is the only owner of the threshold state, so it keeps it as an immutable map
-  replaced on each write, and status reads need no lock or copy. The God Controller's state is two
-  parallel maps used inline by several branches, so it copies both under a lock on every read.
-- Both build JSON with a single `StringBuilder` per response, so serialisation is not a difference.
+- Server: both keep thresholds in a `volatile` immutable map replaced on each write (status reads need no
+  lock or copy) and build JSON with a single `StringBuilder` per response.
+- Browser: both build the page once and update it in place, update existing Chart.js charts, skip polls
+  without a new sample, and leave the threshold form alone while polling.
+
+What remains is the structure, which is what is measured:
+
+- Server: three small classes with one responsibility each vs one class whose `handle()` contains
+  every path (2,822 bytes of bytecode vs at most 326 per MVC method).
+- Browser: MVC views receive change events from the model and touch only the nodes whose data
+  changed. The God module has no model and no notion of "what changed", so on each new sample it looks
+  up every card by selector and rewrites all of its fields.
+
+An earlier version of the God client rebuilt the whole page with `innerHTML` on every update. Review of
+PR #7 pointed out that this mixes a second factor (full re-render vs patching) into the comparison, so it
+was rewritten as above; the M2 results below use the in-place God client.
 
 ## 3. Protocol and instruments
 
@@ -56,19 +66,22 @@ structure itself is kept, because that is what is measured:
 
 **Server** (`bench.py server`, `LoadGen.java`): a closed-loop Java load generator repeats what the
 browser does per poll (`GET /dashboard/api/status`, then `GET /history?since=`). 5 s warm-up, 10 s window.
+Scenarios follow the M1 load profiles; for the dashboard the load factor is the request rate, not the
+sampling interval (the sampling-interval profiles belong to the event-distribution benchmark):
 
-| Scenario | Clients | Pacing |
-|---|---|---|
-| idle | 1 | 1 poll/s |
-| nominal | 10 | 1 poll/s each |
-| saturation | 50 | no think time |
-| burst | 100 | all clients together every 5 s |
-| write-mix | 10 | 100 ms think time, 10 % threshold writes; each client owns one metric |
+| Scenario | M1 profile | Clients | Pacing |
+|---|---|---|---|
+| idle | idle (repaus) | 1 | 1 poll/s |
+| nominal | nominal | 10 | 1 poll/s each |
+| saturation | high frequency (frecvență înaltă) | 50 | no think time |
+| burst | burst | 100 | all clients together every 5 s |
+| write-mix | added for M2: threshold updates | 10 | 100 ms think time, 10 % threshold writes; each client owns one metric |
 
 Latency per request (µs) from the load generator; **update latency** = `PUT` response time,
 **read-after-write** = `PUT` start → first status reflecting it; server CPU from `ps`/`/proc` at
-window edges (10 ms resolution on macOS); allocation (`jdk.ThreadAllocationStatistics`, 1 s period)
-and GC (`jdk.GarbageCollection`) from JFR.
+window edges (10 ms resolution); allocation (`jdk.ThreadAllocationStatistics`, 1 s period)
+and GC (`jdk.GarbageCollection`) from JFR. Idle and nominal use so little CPU per window (about
+0.1 and 0.3 s, i.e. 10–30 clock steps) that CPU per request is reported as **not measurable** there.
 
 **Browser** (`bench.py client`): headless Chromium via Playwright, 1440×900, `/dashboard?poll=250`,
 server sampling at the same 250 ms so every poll brings new data. Scenarios: `default-charts`
@@ -85,10 +98,13 @@ parse records). Shared code is excluded.
 under nominal and write-mix load (3 runs, 15 s from JVM start). It explains a server result.
 
 **Comparison** (`bench.py analyze`): the unit is the run (each run gives one value per metric, e.g. its
-p99). For each metric: median over the 10 runs, IQR (spread of the middle 50 % of runs) and the
-difference of medians in %. A variant counts as **better** only if its median is better by at least
-1 % **and** the two IQR ranges do not overlap (the difference is larger than the run-to-run spread);
-otherwise the variants are reported as **similar**. The rule was fixed before the final runs.
+p99). For each metric: median over the 10 runs, IQR (spread of the middle 50 % of runs), the
+difference of medians in %, and the two-sided **Mann-Whitney U test** planned in M1 (U and p; exact
+distribution when there are no ties, tie-corrected normal approximation otherwise). A variant counts as
+**better** only if p < 0.05 **and**, as an effect-size filter, its median is better by at least 1 % and
+the two IQR ranges do not overlap; otherwise the variants are reported as **similar**. With 10 runs per
+variant the smallest possible exact p is about 1·10⁻⁵ (all runs of one variant better than all runs of
+the other). The rule was fixed before the final runs.
 
 ## 4. Results (13 Dec 2026; Apple M3 Max, macOS, Zulu JDK 17.0.19, Chromium 160 headless)
 
@@ -221,20 +237,29 @@ Problems (all fixed before the final runs):
 - A review of the first MVC implementation found inefficiencies unrelated to the pattern: JSON built
   with streams and string concatenation, a regex split and `Set` per request to check the HTTP method,
   and the threshold map copied under a lock on every read. They were fixed (single `StringBuilder`,
-  constant method sets, immutable copy-on-write state in the model) before the final runs. The God
-  variant already used a `StringBuilder`; its state handling stays as written, because that follows
-  from its structure. The JSON output did not change (contract tests).
+  constant method sets, immutable copy-on-write state) before the final runs. The JSON output did not
+  change (contract tests).
+- Review of PR #7 found that the comparison still mixed in factors other than the pattern: the MVC model
+  had the copy-on-write state but the God server did not (it explained most of the earlier "8–17 % less
+  allocation" result), and the God browser client rebuilt the whole page while MVC patched it. Both God
+  variants now use the same techniques (§2) and all experiments were re-run.
+- PR #8 (event distribution) merged first and introduced the shared variant registry, `EventDistributor`
+  and `MonitorServer.addHandler`; the dashboard now registers as `--variant dashboard=mvc|god`, mounts
+  on `/dashboard` with `addHandler`, and the experiments were re-run on that base.
 
 Changes compared with M1:
 
-- M1 planned the Mann-Whitney U test; for M2 the comparison is descriptive (medians, IQR, % difference,
-  and a fixed "better / similar" rule based on non-overlapping IQRs).
+- Comparison per metric with the M1 Mann-Whitney U test (U and p) plus a fixed effect-size filter
+  (≥ 1 % difference of medians, non-overlapping IQRs); no multiple-comparison correction, so with about
+  50 comparisons a few "better" verdicts could be chance at α = 0.05.
+- Load scenarios mapped to the M1 profiles (§3); write-mix was added for threshold updates.
 - Added browser-side measurements (main-thread time, layouts, DOM, typing) and the JIT diagnostic.
 - "Files/lines changed per new feature" moves to M3, because it needs features added to both variants.
 - The dashboard reuses and extends the existing API (`/history?since&limit`); only dashboard logic
   (status, thresholds) got new endpoints.
-- Dashboard thresholds are display rules; connecting them to the Threshold evaluation / Notifier of the
-  event-distribution component is an M3 integration step.
+- Dashboard thresholds are display rules, separate from the alert rules of the event-distribution
+  component (`--alert`); their `process.cpu.percent` defaults agree (CRIT at 80 %, the alert threshold).
+  Showing alerts on the dashboard is an M3 integration step.
 
 ## 7. Plan until M3
 

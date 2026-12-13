@@ -88,7 +88,7 @@ public final class GodDashboardController implements HttpHandler {
                     int none = 0;
                     String overall = "NONE";
                     List<String> order = List.of("NONE", "OK", "UNKNOWN", "WARN", "CRIT");
-                    StringBuilder out = new StringBuilder();
+                    StringBuilder out = new StringBuilder(4096);
                     for (Metric m : metrics) {
                         if (!scope.equals("all") && !m.scope().equals(scope) && !m.scope().startsWith(scope + "/")) {
                             continue;
@@ -160,13 +160,13 @@ public final class GodDashboardController implements HttpHandler {
                         }
                         out.append('}');
                     }
-                    send(exchange, 200, "application/json; charset=utf-8", "no-store",
-                        "{\"sequence\":" + latest.sequence()
+                    out.insert(0, "{\"sequence\":" + latest.sequence()
                             + ",\"timestamp\":" + Json.quote(latest.timestamp().toString())
                             + ",\"overall\":" + Json.quote(overall)
                             + ",\"counts\":{\"OK\":" + ok + ",\"WARN\":" + warn + ",\"CRIT\":" + crit
                             + ",\"UNKNOWN\":" + unknown + ",\"NONE\":" + none + "}"
-                            + ",\"metrics\":[" + out + "]}");
+                            + ",\"metrics\":[").append("]}");
+                    send(exchange, 200, "application/json; charset=utf-8", "no-store", out.toString());
                 } else if (path.equals("/dashboard/api/thresholds")) {
                     if (method.equals("PUT")) {
                         Query.parse(query, Set.of());
