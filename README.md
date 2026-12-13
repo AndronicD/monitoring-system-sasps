@@ -122,7 +122,7 @@ running anything.
 | burst | 1 ms | synthetic collector only, 200 metrics, 4 extra subscribers | every 4 ms |
 
 Variants compared: `observer`, `polling-spin` (poll interval 0), `polling-sleep-5ms`.
-M2 preliminary results: [docs/benchmarks/m2-preliminary-test.md](docs/benchmarks/m2-preliminary-test.md).
+M2 preliminary results: [docs/benchmarks/m2-preliminary-test.md](docs/benchmarks/m2-preliminary-test.md); latest run: [docs/benchmarks/m2-observer-vs-polling/](docs/benchmarks/m2-observer-vs-polling/README.md).
 
 ## Dashboard
 
