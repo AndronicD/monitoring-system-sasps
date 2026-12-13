@@ -8,6 +8,7 @@ import sasps.contracts.Metric;
 import sasps.contracts.MetricCollector;
 import sasps.contracts.Reading;
 import sasps.contracts.Sample;
+import sasps.dashboard.DashboardTests;
 import sasps.distribution.DistributionTests;
 import sasps.metrics.CollectorTests;
 import sasps.monitoring.demo.MonitoringTests;
@@ -34,6 +35,7 @@ public final class TestSuite {
         StatsTests.run();
         OptionsTests.run();
         BenchTests.run();
+        DashboardTests.run();
         System.out.println("PASS: " + checks + " checks");
     }
 

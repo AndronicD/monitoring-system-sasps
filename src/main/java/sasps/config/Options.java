@@ -18,7 +18,8 @@ public record Options(int port, int intervalMs, String requestedInterface, Strin
                       int extraSubscribers, boolean syntheticOnly) {
 
     public static final Map<String, List<String>> VARIANTS = Map.of(
-        "event-distribution", List.of("observer", "polling")
+        "event-distribution", List.of("observer", "polling"),
+        "dashboard", List.of("mvc", "god")
     );
 
     public static final String USAGE = String.join("\n",

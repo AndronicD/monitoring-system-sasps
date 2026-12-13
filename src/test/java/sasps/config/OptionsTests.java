@@ -15,6 +15,9 @@ public final class OptionsTests {
         Options defaults = Options.parse();
         check(defaults.port() == 8080 && defaults.intervalMs() == 1000 && !defaults.benchmark(), "Defaults");
         check(defaults.variant("event-distribution").equals("observer"), "Pattern variant is the default");
+        check(defaults.variant("dashboard").equals("mvc"), "MVC is the default dashboard");
+        check(Options.parse("--variant", "dashboard=god").variant("dashboard").equals("god"),
+            "God Controller dashboard selectable");
         check(defaults.alertRules().equals(List.of(new AlertRule("process.cpu.percent", 80))), "Default alert");
 
         Options bench = Options.parse("--benchmark", "--interval-ms", "1", "--variant",
@@ -34,6 +37,7 @@ public final class OptionsTests {
         expect(IllegalArgumentException.class, () -> Options.parse("--benchmark", "--interval-ms", "0"));
         expect(IllegalArgumentException.class, () -> Options.parse("--spike-every-ms", "10"));
         expect(IllegalArgumentException.class, () -> Options.parse("--variant", "event-distribution=bogus"));
+        expect(IllegalArgumentException.class, () -> Options.parse("--variant", "dashboard=observer"));
         expect(IllegalArgumentException.class, () -> Options.parse("--variant", "unknown=observer"));
         expect(IllegalArgumentException.class, () -> Options.parse("--port"));
         expect(IllegalArgumentException.class, () -> Options.parse("--nope", "1"));

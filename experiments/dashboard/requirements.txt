@@ -1,0 +1,4 @@
+matplotlib>=3.8
+numpy>=1.26
+lizard>=1.17
+playwright>=1.45

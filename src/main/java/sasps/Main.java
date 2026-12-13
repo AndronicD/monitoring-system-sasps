@@ -5,7 +5,12 @@ import sasps.alerts.AlertRule;
 import sasps.bench.BenchProbe;
 import sasps.bench.SyntheticCollector;
 import sasps.config.Options;
+import sasps.contracts.Metric;
 import sasps.contracts.MetricCollector;
+import sasps.dashboard.god.GodDashboardController;
+import sasps.dashboard.mvc.DashboardController;
+import sasps.dashboard.mvc.DashboardModel;
+import sasps.dashboard.mvc.DashboardView;
 import sasps.distribution.EventDistributor;
 import sasps.distribution.EventDistributors;
 import sasps.metrics.CpuCollector;
@@ -20,6 +25,7 @@ import sasps.server.Json;
 import sasps.server.MonitorServer;
 
 import com.sun.management.OperatingSystemMXBean;
+import com.sun.net.httpserver.HttpHandler;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
@@ -69,6 +75,8 @@ public final class Main {
             Json.metadata(collectors, options.intervalMs(), history.capacity(), interfaceName,
                 options.variants()));
         server.addRoute("/alerts", JSON, () -> Json.alerts(alerts.recent(), alerts.total()));
+        List<Metric> metrics = collectors.stream().flatMap(c -> c.metrics().stream()).toList();
+        server.addHandler("/dashboard", dashboard(options.variant("dashboard"), history, metrics));
         BenchProbe probe = null;
         if (synthetic != null) {
             BenchProbe benchProbe = new BenchProbe(distributor, synthetic, options.intervalMs());
@@ -92,5 +100,14 @@ public final class Main {
         System.out.println("LISTENING http://" + options.bindAddress() + ":" + server.port()
             + " interface=" + interfaceName + " variants=" + options.variants()
             + (options.benchmark() ? " benchmark=on" : ""));
+    }
+
+    /** Builds the dashboard handler for one variant; shared by startup and the contract tests. */
+    public static HttpHandler dashboard(String variant, SampleHistory history, List<Metric> metrics) {
+        if (variant.equals("god")) {
+            return new GodDashboardController(history, metrics);
+        }
+        return new DashboardController(new DashboardModel(history, metrics),
+            new DashboardView(DashboardController.VARIANT));
     }
 }

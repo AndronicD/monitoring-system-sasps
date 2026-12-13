@@ -3,7 +3,11 @@
 
 Not a benchmark. It asserts that the server starts, becomes ready, serves the
 documented endpoints, and reports real readings that move under load.
+
+    python3 traffic/demo.py                              # MVC dashboard (default)
+    python3 traffic/demo.py --variant dashboard=god      # God Controller dashboard
 """
+import argparse
 import json
 import math
 import platform
@@ -49,6 +53,41 @@ def expect_status(base, path, expected):
         require(error.code == expected, f"Expected HTTP {expected} for {path}, got {error.code}")
         return
     raise RuntimeError(f"Expected HTTP {expected} for {path}")
+
+
+def send(base, method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(base + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        require(response.status == 200, f"HTTP status {response.status} for {method} {path}")
+        return json.load(response)
+
+
+def verify_dashboard(base, history, variant):
+    require(get(base, "/metadata")["variants"].get("dashboard") == variant,
+            "Metadata does not report the dashboard variant")
+    cutoff = history[-2]["sequence"]
+    newer = get(base, f"/history?since={cutoff}")
+    require(newer and all(sample["sequence"] > cutoff for sample in newer), "/history?since returned old samples")
+    require(len(get(base, "/history?limit=1")) == 1, "/history?limit=1 did not return one sample")
+
+    status = get(base, "/dashboard/api/status")
+    require(len(status["metrics"]) == EXPECTED_METRICS, "Dashboard status does not cover every metric")
+    require(status["overall"] in ("OK", "WARN", "CRIT", "UNKNOWN", "NONE"), "Invalid overall status")
+    require(status["sequence"] >= history[-1]["sequence"], "Dashboard status is older than history")
+
+    rule = {"metric": "jvm.uptime.ms", "warn": 0, "crit": 1, "direction": "above"}
+    stored = send(base, "PUT", "/dashboard/api/thresholds", rule)["thresholds"]
+    require(any(t["metric"] == "jvm.uptime.ms" for t in stored), "Threshold was not stored")
+    uptime = next(m for m in get(base, "/dashboard/api/status")["metrics"] if m["id"] == "jvm.uptime.ms")
+    require(uptime["status"] == "CRIT", "Read-after-write: new threshold not applied to the status")
+    send(base, "DELETE", "/dashboard/api/thresholds?metric=jvm.uptime.ms")
+
+    with urllib.request.urlopen(base + "/dashboard", timeout=5) as response:
+        require(response.headers["X-Dashboard-Variant"] == variant, "Dashboard page served by the wrong variant")
+        require(b"/dashboard/static/app/controller.js" in response.read(), "Dashboard page does not load its client")
+    return status["overall"]
 
 
 def await_ready(base):
@@ -104,9 +143,9 @@ def verify_history(history, metadata, before):
     return max(sample["readings"]["process.cpu.percent"]["value"] or 0 for sample in load_samples)
 
 
-def start_server(log):
+def start_server(log, variants):
     process = subprocess.Popen(
-        ["bash", "scripts/run.sh", "--port", "0", "--interface",
+        ["bash", "scripts/run.sh", "--port", "0", *[a for v in variants for a in ("--variant", v)], "--interface",
          "lo0" if platform.system() == "Darwin" else "lo"],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=log, text=True,
     )
@@ -136,11 +175,17 @@ def stop_server(process, reader):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--variant", action="append", default=[], metavar="COMPONENT=NAME",
+                        help="passed to the server, e.g. dashboard=god; repeatable")
+    variants = parser.parse_args().variant
+    selected = dict(v.split("=", 1) for v in variants if "=" in v)
+    variant = selected.get("dashboard", "mvc")
     require(platform.system() in ("Darwin", "Linux"), "Smoke check requires macOS or Linux")
     log_path = ROOT / "build/traffic-server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w") as log:
-        process, reader, lines = start_server(log)
+        process, reader, lines = start_server(log, variants)
         try:
             try:
                 line = lines.get(timeout=STARTUP_TIMEOUT_SECONDS)
@@ -176,12 +221,14 @@ def main():
             require(network_delta > 0, "Interface counters did not record actual HTTP traffic")
             expect_status(base, "/work?iterations=5000001", 400)
             expect_status(base, "/not-found", 404)
+            overall = verify_dashboard(base, history, variant)
 
             print(f"PASS: {requests} work requests, {len(history)} samples retained, "
                   f"{len(metadata['metrics'])} metrics")
             print(f"  peak process CPU {peak_cpu:.2f}% | uptime +{uptime_delta:.0f} ms | "
                   f"interface rx +{network_delta:.0f} bytes")
             print(f"  unavailable: {json.dumps(unavailable) if unavailable else 'none'}")
+            print(f"  dashboard {variant}: overall {overall}, threshold read-after-write ok")
         finally:
             stop_server(process, reader)
 

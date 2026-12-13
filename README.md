@@ -30,8 +30,10 @@ Benchmark-only options are listed under [Benchmark](#benchmark).
 | Component | Owner | Pattern (default) | Antipattern |
 |---|---|---|---|
 | `event-distribution` | Andronic Dragos Sebastian | `observer` | `polling` |
+| `dashboard` | Ciornei Alexandru-Ștefan | `mvc` | `god` (God Controller) |
 
     bash scripts/run.sh --variant event-distribution=polling --poll-interval-ms 0
+    bash scripts/run.sh --variant dashboard=god
 
 - `observer` (`distribution/ObserverDistributor`): `MetricService` publishes each sample and
   the distributor calls every subscriber synchronously, in order, isolating subscriber
@@ -45,21 +47,23 @@ Benchmark-only options are listed under [Benchmark](#benchmark).
 Both are behind `distribution/EventDistributor`; the server, history and alert monitor
 do not know which one runs. `/metadata` reports the selected variants.
 
+- `mvc` / `god`: the browser dashboard, see [Dashboard](#dashboard).
+
 **Adding your component (teammates):** register it in `config/Options.VARIANTS`
 (first option is the pattern/default), read the choice with `options.variant("your-component")`
 in `Main`, and expose extra endpoints instead of editing the dispatcher:
 `MonitorServer.addRoute(path, contentType, body)` for a plain GET endpoint at one exact path, or
 `MonitorServer.addHandler(prefix, httpHandler)` for a whole subtree (`/prefix` and `/prefix/...`)
 that needs other methods, query strings or its own status codes. Handlers run before the
-GET-only rule. `/dashboard` is reserved for a handler: the browser dashboard (PR #7) should
-register `"dashboard", List.of("mvc", "god")` in `Options.VARIANTS`, be selected with
-`--variant dashboard=mvc|god`, and mount itself with `addHandler("/dashboard", ...)`. Add your variants to `bench/BenchmarkRunner.VARIANTS`
+GET-only rule; the browser dashboard mounts itself this way with `addHandler("/dashboard", ...)`.
+Add your variants to `bench/BenchmarkRunner.VARIANTS`
 and metrics to its report if you want them in the benchmark tables.
 
 ## Test
 
     bash scripts/test.sh        # Java tests
     python3 traffic/demo.py     # bounded smoke check: starts the server, drives work, stops it
+    python3 traffic/demo.py --variant dashboard=god   # same check with the God Controller dashboard
 
 The smoke check starts its own server on a free port, waits for readiness, exercises
 `/work`, verifies the readings and history, and always stops the process it started.
@@ -69,12 +73,14 @@ It is a smoke test, not a benchmark. Server output goes to `build/traffic-server
 
 | GET | Returns |
 |---|---|
+| `/` | Index of all endpoints, including those registered by components |
 | `/health` | 503 until the first sample, then 200 |
 | `/metadata` | Source, unit and meaning of each metric |
 | `/metrics` | Latest sample |
-| `/history` | Last 60 samples |
+| `/history` | Last 60 samples; `?since=SEQ` only samples newer than SEQ, `?limit=N` only the newest N |
 | `/work?iterations=N` | Burns CPU so you can watch the numbers move |
 | `/alerts` | Alert count and the last 100 alerts (rule crossed upward; re-arms at or below the threshold) |
+| `/dashboard` | Browser dashboard and its API (see [Dashboard](#dashboard)) |
 | `/bench/reset`, `/bench/report` | Benchmark mode only: start a measurement window / `key=value` report |
 
 Unavailable readings are `null` with a reason, never a fake zero. Rate and delta
@@ -118,6 +124,41 @@ running anything.
 Variants compared: `observer`, `polling-spin` (poll interval 0), `polling-sleep-5ms`.
 M2 preliminary results: [docs/benchmarks/m2-preliminary-test.md](docs/benchmarks/m2-preliminary-test.md).
 
+## Dashboard
+
+    bash scripts/run.sh --port 8080                            # MVC (default)
+    bash scripts/run.sh --port 8080 --variant dashboard=god    # God Controller
+    open http://127.0.0.1:8080/dashboard                       # ?poll=500 changes the refresh interval (ms)
+
+Metric cards with live values and status, history charts (Chart.js, vendored), a scope and
+text filter, and per-metric thresholds you can edit. Thresholds are display rules
+(`warn`, `crit`, `direction` `above|below`) kept in memory; a restart restores the defaults
+(host/process CPU %, heap used against the 64 MB cap, live threads). Status is `OK`, `WARN`,
+`CRIT`, `UNKNOWN` (rule exists but the reading is unavailable) or `NONE` (no rule).
+
+Dashboard thresholds are separate from `--alert` rules (`alerts/`): alerts are events
+delivered by the event-distribution component, thresholds only colour the dashboard. The
+`process.cpu.percent` defaults agree: the dashboard's CRIT limit is the same 80 % as the default
+alert `process.cpu.percent>80`, and it shows WARN earlier, from 50 %. Showing alerts on the
+dashboard is planned for M3.
+
+The dashboard exists twice, for the course comparison: **MVC** (`DashboardModel`,
+`DashboardView`, `DashboardController` and `dashboard/mvc/{model,view,controller}.js`) and a
+**God Controller** antipattern (`GodDashboardController` and `dashboard/god/controller.js`).
+Both serve byte-identical JSON (checked by `DashboardTests`) and the same page and CSS; only
+the internal structure differs.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/dashboard`, `/dashboard/static/...` | Page, the variant's client code, shared CSS/JS |
+| GET | `/dashboard/api/status?scope=host\|process\|host/interface` | Latest value, status, threshold and `sinceSequence` per metric, plus the overall status |
+| GET, PUT, DELETE | `/dashboard/api/thresholds` | List; `PUT {"metric","warn","crit","direction"}`; `DELETE ?metric=ID` |
+
+The threshold API is unauthenticated, like the rest of the server: keep the default
+`--bind 127.0.0.1`, or publish Docker ports on `127.0.0.1` only. The browser reads the existing
+`/metadata` and `/history?since=` endpoints for labels and charts. Experiments comparing the two
+variants: [experiments/dashboard/](experiments/dashboard/README.md).
+
 ## Metrics
 
 19 metrics, all defined in `/metadata`.
@@ -145,6 +186,11 @@ the jar.
     docker build -t sasps-monitor .
     docker run --rm -p 127.0.0.1:8080:8080 sasps-monitor
     curl -sS http://127.0.0.1:8080/health
+    open http://127.0.0.1:8080/dashboard     # MVC dashboard (default)
+
+    # God Controller dashboard: override the command and add the variant
+    docker run --rm -p 127.0.0.1:8080:8080 sasps-monitor \
+      bash scripts/run.sh --port 8080 --bind 0.0.0.0 --variant dashboard=god
 
 `demo/Dockerfile` - demo-specific deployment. Adds Python and `traffic/`, so the
 smoke check and the Java tests also run inside the container.
@@ -170,9 +216,15 @@ are unaffected.
       config/             Options (CLI parsing, variant registry)
       bench/              SyntheticCollector, BenchProbe (/bench endpoints), BenchmarkRunner (harness)
       stats/              Percentiles, IQR, Mann-Whitney U
-      server/             MonitorServer (endpoints, addRoute/addHandler, workload), Json (responses)
+      server/             MonitorServer (endpoints, addRoute/addHandler, workload), Json (responses), Query (parameters)
+      dashboard/mvc/      Browser dashboard as MVC: DashboardModel, DashboardView, DashboardController
+      dashboard/god/      Browser dashboard as a God Controller (antipattern)
       Main.java           Startup wiring
+    src/main/resources/dashboard/
+      shared/             Page, CSS, formatting helpers, vendored Chart.js
+      mvc/, god/          Browser code of each dashboard variant
     src/test/java/sasps/  TestSuite entry point plus one test class per package
     traffic/              Bounded traffic generator and smoke checks
     scripts/              build.sh, run.sh, test.sh, bench.sh
     docs/benchmarks/      Committed benchmark summaries
+    experiments/dashboard/  Dashboard MVC vs God Controller benchmark (bench.py), methodology and results
